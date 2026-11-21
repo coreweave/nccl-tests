@@ -1,4 +1,5 @@
 #include "config.h"
+#include "secrets.h"
 
 #include <netdb.h>
 #include <stdlib.h>
@@ -36,8 +37,9 @@ namespace ext {
 // on purpose: it records a narrower set of prefixes than the fork passes through (no SLURM_*,
 // NVIDIA_*, NV_* or LD_*), it must stay safe under a fork pin that passes envp unfiltered, and
 // the same credential rules protect anything else the reporter sends. The name parts and value
-// prefixes below mirror the fork's SENSITIVE_ENV_NAME_PARTS and SECRET_VALUE_PREFIXES; keep them
-// in sync with util.cu, adding to both. The reporter may be stricter (it also drops USER).
+// prefixes in secrets.cc mirror the fork's SENSITIVE_ENV_NAME_PARTS and SECRET_VALUE_PREFIXES;
+// keep them in sync with util.cu, adding to both. The reporter may be stricter (it also drops
+// USER).
 
 // Environment variables are recorded by name prefix. These prefixes cover the libraries that
 // decide how NCCL moves data. Nothing outside them is read.
@@ -46,32 +48,6 @@ static const char *const kRecordedPrefixes[] = {
     "OMPI_", "OPAL_", "PRTE_", "PMIX_", "PMI_", "MPICH_", "I_MPI_",
     "CUDA_", "GDRCOPY_", "MLX5_", "RDMAV_", "IBV_",
 };
-
-// A name containing one of these parts holds a credential or an identity and is dropped,
-// unless it also contains an exempt part. InfiniBand partition keys are settings, not secrets.
-static const char *const kSensitiveNameParts[] = {
-    "KEY", "TOKEN", "SECRET", "PASS", "PWD", "CRED", "AUTH", "PRIVATE", "SIGNING", "SIGNATURE",
-    "HMAC", "SALT", "JWT", "BEARER", "COOKIE", "SESSION", "LICENSE", "LICENCE", "DSN", "URL",
-    "DATABASE", "REDIS", "MONGODB", "CONNECTION_STRING", "USERNAME", "USER", "EMAIL",
-};
-static const char *const kExemptNameParts[] = {"PKEY"};
-
-// A value that starts with one of these, compared exactly, is a credential issued by a known
-// service. The variable is kept and the value replaced, so the setting is known to exist
-// without its content. Same list as the fork's SECRET_VALUE_PREFIXES, plus "Basic ".
-static const char *const kSecretValuePrefixes[] = {
-    "sk-", "sk_", "rk_",                                   // OpenAI, Anthropic, Stripe
-    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",  // GitHub
-    "glpat-",                                              // GitLab
-    "xox", "xapp-",                                        // Slack
-    "AKIA", "ASIA",                                        // AWS access key ids
-    "AIza", "ya29.",                                       // Google API key, OAuth token
-    "hf_", "npm_", "pypi-", "dop_v1_", "SG.",
-    "eyJ",                                                 // base64 JSON, as in a JWT
-    "-----BEGIN",                                          // PEM block
-    "Bearer ", "Basic ",
-};
-static const char kRedactedValue[] = "<redacted>";
 
 // Name comparisons ignore case.
 template <size_t N>
@@ -83,28 +59,16 @@ static bool name_starts_with(const std::string &name, const char *const (&prefix
   return false;
 }
 
-template <size_t N>
-static bool name_contains(const std::string &name, const char *const (&parts)[N]) {
-  std::string upper = name;
-  for (char &ch : upper) ch = (char)toupper((unsigned char)ch);
-  for (const char *p : parts) if (upper.find(p) != std::string::npos) return true;
-  return false;
-}
-
 // True when a set variable belongs in the config rows. The reporter's own settings never do.
 static bool is_recorded(const std::string &key) {
   if (strncasecmp(key.c_str(), "NCCL_TESTS_REPORT", 17) == 0) return false;
   if (!name_starts_with(key, kRecordedPrefixes)) return false;
-  if (name_contains(key, kSensitiveNameParts) && !name_contains(key, kExemptNameParts)) return false;
+  if (is_sensitive_name(key)) return false;
   return true;
 }
 
 static std::string recorded_value(const std::string &val) {
-  for (const char *p : kSecretValuePrefixes) {
-    size_t n = strlen(p);
-    if (val.size() >= n && val.compare(0, n, p) == 0) return kRedactedValue;
-  }
-  return val;
+  return has_secret_value_prefix(val) ? kRedacted : val;
 }
 
 static const char *kUrlFileDefault = "/etc/perf-telemetry/url";
