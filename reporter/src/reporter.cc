@@ -445,15 +445,15 @@ LogOutcome handle_own_log_inner(State &s) {
   if (path.empty() && !s.cap.path.empty()) {
     // No NCCL_DEBUG_FILE: send the copy of this process's stdout and stderr, which holds
     // NCCL's debug lines when NCCL_DEBUG is set. Stop it first so the file is complete.
-    bool drained = capture_stop(&s.cap, 2000);
+    bool complete = capture_stop(&s.cap, 2000);
     path = s.cap.path;
     kind = "nccl-output-";
-    if (!drained) {
-      // tee is still passing output to a slow consumer and keeps running until it is done.
-      // A partial copy is not sent as if it were whole.
+    if (!complete) {
+      // tee is still passing output to a slow consumer, failed to append part of it, or its
+      // exit status was lost. A partial copy is not sent as if it were whole.
       o.file = kind + o.host + "-" + std::to_string(o.pid) + ".log";
       o.status = "copy_incomplete";
-      dbg("output copy still draining after 2 s, not sent");
+      dbg("output copy not confirmed complete (tee still running after 2 s, failed, or its status was lost), not sent");
       return o;
     }
   }

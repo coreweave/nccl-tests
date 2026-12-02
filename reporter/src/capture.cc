@@ -51,13 +51,43 @@ bool spawn_tee(int read_end, int out_fd, int err_fd, const std::string &path, pi
   return true;
 }
 
-// True when fd 1 and fd 2 lead to the same place: the same open file, pipe, socket or
-// terminal. Then one pipe and one tee keep their order exactly.
-bool same_destination() {
+enum class Destination { kSeparate, kShared, kAmbiguous };
+
+// True when fd 1 and fd 2 share one open file description, so one offset. File status flags
+// belong to the description, not the descriptor: a flag set through fd 1 shows on fd 2 only
+// when they share it. O_NONBLOCK does nothing on a regular file, so toggling it for the check
+// cannot change a write, and it is put back right away. kcmp(2) would answer directly, but
+// seccomp often blocks it in containers. *known is false when a fcntl call failed.
+bool shares_description(bool *known) {
+  *known = false;
+  int f1 = fcntl(1, F_GETFL), f2 = fcntl(2, F_GETFL);
+  if (f1 < 0 || f2 < 0) return false;
+  *known = true;
+  if ((f1 ^ f2) & O_NONBLOCK) return false;  // differ already: two descriptions
+  if (fcntl(1, F_SETFL, f1 ^ O_NONBLOCK) < 0) { *known = false; return false; }
+  int after = fcntl(2, F_GETFL);
+  fcntl(1, F_SETFL, f1);
+  if (after < 0) { *known = false; return false; }
+  return ((after ^ f2) & O_NONBLOCK) != 0;
+}
+
+// Where fd 1 and fd 2 lead. kShared: the same terminal, pipe, socket, or one open of a file
+// (`>log 2>&1`); one pipe and one tee then keep their order exactly. kSeparate: different
+// places, one pipe and tee each. kAmbiguous: two separate opens of the same regular file
+// (`>log 2>log`). Each has its own offset, so the program's writes overwrite each other in a
+// way a copy through tee cannot reproduce, and merging them would change the file. No copy
+// is kept then.
+Destination destination() {
   struct stat a, b;
-  if (fstat(1, &a) != 0 || fstat(2, &b) != 0) return false;
-  if (S_ISCHR(a.st_mode) && S_ISCHR(b.st_mode)) return a.st_rdev == b.st_rdev;
-  return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+  if (fstat(1, &a) != 0 || fstat(2, &b) != 0) return Destination::kSeparate;
+  if (S_ISCHR(a.st_mode) && S_ISCHR(b.st_mode))
+    return a.st_rdev == b.st_rdev ? Destination::kShared : Destination::kSeparate;
+  if (a.st_dev != b.st_dev || a.st_ino != b.st_ino) return Destination::kSeparate;
+  if (!S_ISREG(a.st_mode)) return Destination::kShared;  // a pipe or socket has no offset
+  bool known = false;
+  bool shared = shares_description(&known);
+  if (!known) return Destination::kAmbiguous;
+  return shared ? Destination::kShared : Destination::kAmbiguous;
 }
 
 // stdio picks stdout's buffering on its first use: line buffering for a terminal, full
@@ -77,6 +107,11 @@ void keep_terminal_line_buffering() {
 bool capture_start(OutputCapture *c, const std::string &dir, std::string *err) {
   if (c->active) return true;
   std::string base = dir.empty() ? "/tmp" : dir;
+  const Destination dest = destination();
+  if (dest == Destination::kAmbiguous) {
+    *err = "stdout and stderr are two separate opens of the same file, and a copy would change what lands in it";
+    return false;
+  }
   c->path = base + "/nccl-tests-output-" + std::to_string((int)getpid()) + ".log";
   int f = open(c->path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (f < 0) { *err = "cannot create " + c->path + ": " + strerror(errno); c->path.clear(); return false; }
@@ -84,7 +119,7 @@ bool capture_start(OutputCapture *c, const std::string &dir, std::string *err) {
   fflush(stdout);
   fflush(stderr);
   keep_terminal_line_buffering();
-  const bool shared = same_destination();
+  const bool shared = dest == Destination::kShared;
   const int npipes = shared ? 1 : 2;
   int pipes[2][2] = {{-1, -1}, {-1, -1}};
   bool ok = true;
@@ -131,18 +166,30 @@ bool capture_stop(OutputCapture *c, int wait_ms) {
   for (int i = 0; i < 2; ++i) {
     if (c->saved[i] >= 0) dup2(c->saved[i], i + 1);
   }
-  bool drained = true;
+  bool complete = true;
   for (int i = 0; i < 2; ++i) {
     if (c->tee_pid[i] <= 0) continue;
     int waited = 0;
     for (;;) {
       int st;
       pid_t r = waitpid(c->tee_pid[i], &st, WNOHANG);
-      if (r == c->tee_pid[i] || (r < 0 && errno != EINTR)) break;
+      if (r == c->tee_pid[i]) {
+        // tee exits nonzero when it could not append everything, for example on a full
+        // temporary file system, while it still passed the output through. Only a clean exit
+        // means the copy is whole.
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) complete = false;
+        break;
+      }
+      if (r < 0 && errno != EINTR) {
+        // The exit status is lost, for example ECHILD when the program ignores SIGCHLD and the
+        // child was reaped automatically. A copy that cannot be confirmed is not sent as whole.
+        complete = false;
+        break;
+      }
       if (waited >= wait_ms) {
         // Still passing output to a slow consumer. Never kill it: that would drop output the
         // user should see. It finishes on its own; the copy is reported as incomplete.
-        drained = false;
+        complete = false;
         break;
       }
       struct timespec ts = {0, 10 * 1000 * 1000};
@@ -152,7 +199,7 @@ bool capture_stop(OutputCapture *c, int wait_ms) {
     c->tee_pid[i] = -1;
   }
   for (int i = 0; i < 2; ++i) close_fd(c->saved[i]);
-  return drained;
+  return complete;
 }
 
 }  // namespace ext

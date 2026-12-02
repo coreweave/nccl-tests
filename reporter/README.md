@@ -149,7 +149,13 @@ the log is handled, and sends that copy as `nccl-output-<host>-<pid>.log` instea
   terminal stdout that has not been written yet is set to line buffering first, the mode it
   would have had.
 - A tee still passing output to a slow consumer is never stopped early; the copy is then not
-  sent and its status is `copy_incomplete`.
+  sent and its status is `copy_incomplete`. The same happens when a tee exits nonzero, for
+  example because it could not append to a full `$TMPDIR`, or when its exit status is lost
+  because the program ignores `SIGCHLD`: only a copy confirmed whole is sent.
+- When stdout and stderr are two separate opens of the same file, as in `>log 2>log`, no copy
+  is kept and the status is `no_debug_file`. Their writes overwrite each other through two
+  offsets, and a copy could not leave that file as the program would. `>log 2>&1` is one open
+  and is copied normally.
 - tee is a separate process started with `posix_spawnp`, so a crash of the test still delivers
   its last lines, and MPI libraries that warn on `fork()` stay quiet.
 - The copy stops when the process handles its log, at `process_end` or `finalize`, and its file
@@ -188,7 +194,7 @@ of credentials and is not a guarantee.
   rank 0 records one `log_status` config row per process with `source=logs`. The value is
   `delivered`, `failed`, `no_results_endpoint`, `no_artifact_endpoint`, `no_run_id`, `no_debug_file` (no
   `NCCL_DEBUG_FILE` and no output copy), `copy_incomplete` (the output copy was still being
-  passed to a slow consumer after 2 s, so it was not sent), `missing`,
+  passed to a slow consumer after 2 s, or tee failed or its exit status was lost, so it was not sent), `missing`,
   `unreadable` or `over_limit`, and context has `log_node`, `pid`, `file`, `bytes` and, for a log that was read, `redactions`. The
   results therefore say what happened to every node's log, also when none was sent.
 - Uploads happen at the end of the run, before `MPI_Finalize`, so they never count toward the

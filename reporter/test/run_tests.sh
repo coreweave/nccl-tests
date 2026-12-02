@@ -365,6 +365,22 @@ env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTI
     "$BIN" all_reduce_perf -b 8 -e 1G -g 4 >"$WORK/c8.both" 2>&1
 check "output copy: shared stdout and stderr keep their order" 'f=$(ls "$WORK"/m.artifact.nccl-output-*.log) && [[ -s $f ]] && python3 -c "import sys;c=open(sys.argv[1],\"rb\").read();b=open(sys.argv[2],\"rb\").read();sys.exit(0 if c in b and b\"nccl-tests-ext\" in c and b\"Collective test starting\" in c else 1)" "$f" "$WORK/c8.both"'
 reset_mock
+# Two separate opens of one file: each has its own offset, so the program's writes overwrite
+# each other there. A copy through tee could not reproduce that, so none is kept.
+env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_TESTS_REPORT_DEBUG=1 TMPDIR="$WORK/tmpc" \
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 >"$WORK/c9.same" 2>"$WORK/c9.same"
+RC=$?
+check "output copy: separate opens of one file are not copied" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(statuses) == no_debug_file && -z $(ls -A "$WORK/tmpc") ]]'
+# A tee that passes the output through but exits nonzero, as on a full $TMPDIR, leaves a copy
+# that cannot be trusted: it is not sent, and what the user sees is unchanged.
+mkdir -p "$WORK/badtee"
+printf '#!/bin/sh\ncat\nexit 1\n' > "$WORK/badtee/tee"
+chmod +x "$WORK/badtee/tee"
+reset_mock
+run c10 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" PATH="$WORK/badtee:$PATH"
+check "output copy: a tee that exits nonzero is copy_incomplete" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
+check "output copy: a failed tee still passes stdout through" 'cmp -s "$WORK/l1.out" "$WORK/c10.out"'
+reset_mock
 run l7 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/nope.%h.log"
 check "status: a missing debug file"               '[[ $(statuses) == missing && $(nartifacts) -eq 0 ]]'
 python3 -c "import sys;open(sys.argv[1],'w').write(''.join('line %06d '%i + 'x'*90 + '\n' for i in range(40000)))" "$WORK/big.log"
