@@ -283,7 +283,7 @@ ENV UCX_VFS_ENABLE=no
 #     rm -r /tmp/*
 
 # NCCL Tests
-ENV NCCL_TESTS_COMMITISH=f727aa2a540fef911de9d7bfd8852bc5d2c69815
+ENV NCCL_TESTS_COMMITISH=b4d5beebca8a76cf01335f724d154b9b9d394d96
 WORKDIR /opt/nccl-tests
 RUN wget -q -O - https://github.com/NVIDIA/nccl-tests/archive/${NCCL_TESTS_COMMITISH}.tar.gz | tar --strip-components=1 -xzf - && \
     make -j20 MPI=1 && \
