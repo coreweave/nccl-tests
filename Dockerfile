@@ -299,7 +299,7 @@ ARG REPORTER_ARTIFACT_HOSTS=""
 ARG REPORTER_IMAGE=""
 ENV NCCL_TESTS_REPORT_IMAGE=${REPORTER_IMAGE}
 ENV NCCL_TESTS_REPO=coreweave/nccl-tests-json
-ENV NCCL_TESTS_COMMITISH=d90caf6f4720e9eca31da74ed1ce8b01bb22eec1
+ENV NCCL_TESTS_COMMITISH=2db7a4588328fd8deb36af4c79cfef2dad2456f2
 COPY reporter /opt/nccl-tests-reporter
 RUN make -C /opt/nccl-tests-reporter clean lib \
         DEFAULT_HOSTS="${REPORTER_DEFAULT_HOSTS}" \
