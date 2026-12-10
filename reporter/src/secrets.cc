@@ -97,6 +97,31 @@ size_t token_run(const std::string &s, size_t i) {
   return j - i;
 }
 
+// The end of the PEM block whose BEGIN marker is at i, or npos when nothing there is to be
+// removed. A private key block is always removed: through its END marker, or to the end of
+// the log when it has none. With any_block, as for the value of a sensitive assignment, any
+// other block that has an END marker is removed too. The END marker may sit on the BEGIN
+// line, as in a key printed with escaped newlines.
+size_t pem_block_end(const std::string &s, size_t i, bool any_block) {
+  if (s.compare(i, 11, "-----BEGIN ") != 0) return std::string::npos;
+  size_t eol = line_end(s, i);
+  bool priv = s.substr(i, eol - i).find("PRIVATE KEY-----") != std::string::npos;
+  if (!priv && !any_block) return std::string::npos;
+  size_t end = s.find("-----END ", i + 11);
+  if (end == std::string::npos) return priv ? s.size() : std::string::npos;
+  size_t end_eol = line_end(s, end);
+  size_t close = s.find("-----", end + 9);
+  return (close == std::string::npos || close >= end_eol) ? end_eol : close + 5;
+}
+
+// The index just past the next `quote` on the line, searching from i, or npos when the line
+// has none. A backslash escapes the character after it, so \" does not end a quoted value.
+size_t after_closing_quote(const std::string &s, size_t i, char quote) {
+  size_t eol = line_end(s, i);
+  while (i < eol && s[i] != quote) i += (s[i] == '\\' && i + 1 < eol) ? 2 : 1;
+  return i < eol ? i + 1 : std::string::npos;
+}
+
 }  // namespace
 
 bool is_sensitive_name(const std::string &name) {
@@ -128,15 +153,9 @@ std::string scrub_log(const std::string &in, size_t *redactions) {
     bool boundary = i == 0 || !is_name_char(in[i - 1]);
 
     // A PEM private key block, through its END line. Without an END line, the rest of the log.
-    if (c == '-' && in.compare(i, 11, "-----BEGIN ") == 0) {
-      size_t eol = line_end(in, i);
-      if (in.substr(i, eol - i).find("PRIVATE KEY-----") != std::string::npos) {
-        size_t end = in.find("-----END ", eol);
-        size_t stop = n;
-        if (end != std::string::npos) {
-          size_t close = in.find("-----", end + 9);
-          stop = close == std::string::npos ? line_end(in, end) : close + 5;
-        }
+    if (c == '-') {
+      size_t stop = pem_block_end(in, i, false);
+      if (stop != std::string::npos) {
         out += "<redacted private key>";
         ++count;
         i = stop;
@@ -205,13 +224,29 @@ std::string scrub_log(const std::string &in, size_t *redactions) {
       if (j < n && in[j] == '=' && is_sensitive_name(name)) {
         out.append(in, i, j + 1 - i);
         size_t k = j + 1;
+        const bool quoted = k < n && (in[k] == '"' || in[k] == '\'');
+        const size_t v = quoted ? k + 1 : k;  // where the value itself starts
         size_t stop;
-        if (k < n && (in[k] == '"' || in[k] == '\'')) {
-          size_t q = in.find(in[k], k + 1);
-          size_t eol = line_end(in, k + 1);
-          stop = (q == std::string::npos || q > eol) ? eol : q + 1;
+        // The value is taken whole before any other rule looks at it, so a value with a
+        // structure of its own must be measured here: a PEM block runs over several lines,
+        // and "Bearer token" or "Basic token" has a space inside it.
+        size_t pem = v < n ? pem_block_end(in, v, true) : std::string::npos;
+        if (pem != std::string::npos) {
+          stop = pem;
+          if (quoted) {
+            size_t q = after_closing_quote(in, stop, in[k]);
+            if (q != std::string::npos) stop = q;
+          }
+        } else if (quoted) {
+          size_t q = after_closing_quote(in, v, in[k]);
+          stop = q == std::string::npos ? line_end(in, v) : q;
         } else {
           stop = k;
+          const size_t scheme = starts_with_ci(in, k, "bearer ") ? 7 : starts_with_ci(in, k, "basic ") ? 6 : 0;
+          if (scheme) {
+            stop = k + scheme;
+            while (stop < n && is_space(in[stop])) ++stop;
+          }
           while (stop < n && !isspace((unsigned char)in[stop])) ++stop;
         }
         if (stop > k) { out += kRedacted; ++count; }

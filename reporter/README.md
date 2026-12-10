@@ -142,7 +142,8 @@ the log is handled, and sends that copy as `nccl-output-<host>-<pid>.log` instea
 
 - A pipe replaces fd 1 and fd 2, and a `tee -a -i --` child passes every byte through to the
   original descriptor and appends it to a file in `$TMPDIR` (else `/tmp`), readable only by the
-  user. When stdout and stderr go to the same place, such as a terminal or `>log 2>&1`, they
+  user. The file name ends in a random suffix, so processes that share `$TMPDIR` across nodes,
+  or a file left by a crashed process, never collide. When stdout and stderr go to the same place, such as a terminal or `>log 2>&1`, they
   share one pipe and one tee, so their order is exact. When they go to different places, each
   has its own, and only the interleaving inside the copy can differ. What the terminal,
   `mpirun`, Slurm or the pod log shows is unchanged in content, order and destination. A
@@ -152,6 +153,12 @@ the log is handled, and sends that copy as `nccl-output-<host>-<pid>.log` instea
   sent and its status is `copy_incomplete`. The same happens when a tee exits nonzero, for
   example because it could not append to a full `$TMPDIR`, or when its exit status is lost
   because the program ignores `SIGCHLD`: only a copy confirmed whole is sent.
+- When a tee is still passing earlier output after that wait, what the process prints next goes
+  through a second relay (`sh` running `cat`) that starts only once that tee has exited, so it
+  cannot arrive ahead of the earlier output. Without `sh` on `PATH` it is written directly.
+- tee runs with `SIGXFSZ` blocked. Under a file size limit (`ulimit -f`) that the copy reaches,
+  its append fails instead of the signal ending it, so it keeps passing output through, and
+  the copy is `copy_incomplete`.
 - When stdout and stderr are two separate opens of the same file, as in `>log 2>log`, no copy
   is kept and the status is `no_debug_file`. Their writes overwrite each other through two
   offsets, and a copy could not leave that file as the program would. `>log 2>&1` is one open
@@ -180,7 +187,9 @@ before it sends it, in one pass over the text. What is replaced:
 - the password in a URL, as in `https://user:<redacted>@host`
 - the value of `NAME=value` when the name is one the environment filter drops (see
   [Recorded environment variables](#recorded-environment-variables)), as in an environment
-  dump or a `--password=...` flag
+  dump or a `--password=...` flag. A quoted value ends at its closing quote, and `\"` inside
+  it does not end it. A value that is a PEM block is replaced through its END line, also over
+  several lines, and a value that starts with `Bearer ` or `Basic ` includes the token after it
 
 Each one becomes `<redacted>`, and everything else is sent byte for byte. The number replaced is
 in the `redactions` context of the log's `log_status` row. It catches the usual shapes

@@ -14,6 +14,7 @@
 //   FAKE_MIN, FAKE_MAX, FAKE_STEP and FAKE_FACTOR are the size settings run_config reports,
 //   default 8, 1G, 0 and 2. FAKE_SIZES, a comma list, replaces the doubling sizes of each cycle,
 //   for example the rounded byte counts of a -b 8 -e 16 -i 1 float sweep.
+//   FAKE_CHATTER prints that many extra lines to stdout, as a run with NCCL_DEBUG=INFO does.
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -44,6 +45,8 @@ int main(int argc, char **argv, char **envp) {
     fflush(stdout);
     abort();
   }
+  for (int i = 0, n = envi("FAKE_CHATTER", 0); i < n; ++i)
+    printf("NCCL INFO fake debug line %06d of a run that prints a lot\n", i);
   nccl_tests_ext_identify_writer(writer);
   const char *fmax = getenv("FAKE_MAX");
   nccl_tests_ext_run_config("all_reduce_perf", "2.18.3", 22104, 23102, 12040,

@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -25,30 +26,90 @@ void close_fd(int &fd) {
   fd = -1;
 }
 
-// Starts `tee -a -i -- path` reading read_end and writing to out_fd. Its own errors go to
-// err_fd. `--` ends option parsing, so a path that starts with '-' is still a file name.
-bool spawn_tee(int read_end, int out_fd, int err_fd, const std::string &path, pid_t *pid, std::string *err) {
+// A child gets its extra descriptor as this number.
+const int kChildFd = 3;
+
+// posix_spawn hands a descriptor to the child with dup2, which clears close-on-exec on the
+// copy. When the descriptor already has the target number there is no copy, and the flag may
+// stay set. Moves such a descriptor to a higher number. Returns -1 when that fails.
+int off_child_fd(int fd) {
+  if (fd != kChildFd) return fd;
+  int moved = fcntl(fd, F_DUPFD_CLOEXEC, kChildFd + 1);
+  close(fd);
+  return moved;
+}
+
+// A pipe with close-on-exec on both ends, neither of them kChildFd.
+bool cloexec_pipe(int p[2]) {
+  if (pipe(p) != 0) { p[0] = p[1] = -1; return false; }
+  fcntl(p[0], F_SETFD, FD_CLOEXEC);
+  fcntl(p[1], F_SETFD, FD_CLOEXEC);
+  p[0] = off_child_fd(p[0]);
+  p[1] = off_child_fd(p[1]);
+  if (p[0] < 0 || p[1] < 0) { close_fd(p[0]); close_fd(p[1]); return false; }
+  return true;
+}
+
+// Starts argv with read_end as its stdin, out_fd as its stdout, err_fd as its stderr and
+// extra_fd as its fd 3. block_xfsz starts it with SIGXFSZ blocked. Returns posix_spawnp's code.
+int spawn_relay(char *const argv[], int read_end, int out_fd, int err_fd, int extra_fd, bool block_xfsz, pid_t *pid) {
   posix_spawn_file_actions_t fa;
-  if (posix_spawn_file_actions_init(&fa) != 0) { *err = "posix_spawn_file_actions_init failed"; return false; }
+  if (posix_spawn_file_actions_init(&fa) != 0) return ENOMEM;
   posix_spawn_file_actions_adddup2(&fa, read_end, 0);
   posix_spawn_file_actions_adddup2(&fa, out_fd, 1);
   posix_spawn_file_actions_adddup2(&fa, err_fd, 2);
+  posix_spawn_file_actions_adddup2(&fa, extra_fd, kChildFd);
   posix_spawnattr_t at;
   posix_spawnattr_init(&at);
-  // tee -i ignores SIGINT, so an interrupted test still has its output drained. Every other
-  // signal keeps its default, so tee ends with the job.
-  sigset_t none;
-  sigemptyset(&none);
-  posix_spawnattr_setsigmask(&at, &none);
+  sigset_t mask;
+  sigemptyset(&mask);
+  if (block_xfsz) sigaddset(&mask, SIGXFSZ);
+  posix_spawnattr_setsigmask(&at, &mask);
   posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK);
+  int rc = posix_spawnp(pid, argv[0], &fa, &at, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&at);
+  return rc;
+}
+
+// Starts `tee -a -i -- path` reading read_end and writing to out_fd. Its own errors go to
+// err_fd. `--` ends option parsing, so a path that starts with '-' is still a file name.
+// done_fd is the write end of a pipe that only this child keeps open, so its read end reports
+// EOF once the child has exited.
+bool spawn_tee(int read_end, int out_fd, int err_fd, int done_fd, const std::string &path, pid_t *pid, std::string *err) {
+  // tee -i ignores SIGINT, so an interrupted test still has its output drained. Every other
+  // signal keeps its default, so tee ends with the job, except SIGXFSZ, which is blocked.
+  // Under a file size limit (ulimit -f) the copy can reach the limit. With the signal
+  // delivered, tee would die, and the test's next write would find no reader and kill the
+  // test with SIGPIPE. With it blocked, the append fails with EFBIG instead: tee reports it,
+  // keeps passing output through, and exits nonzero, so the copy counts as incomplete.
   char a0[] = "tee", a1[] = "-a", a2[] = "-i", a3[] = "--";
   std::string p = path;
   char *argv[] = {a0, a1, a2, a3, &p[0], nullptr};
-  int rc = posix_spawnp(pid, "tee", &fa, &at, argv, environ);
-  posix_spawn_file_actions_destroy(&fa);
-  posix_spawnattr_destroy(&at);
+  int rc = spawn_relay(argv, read_end, out_fd, err_fd, done_fd, true, pid);
   if (rc != 0) { *err = std::string("cannot start tee: ") + strerror(rc); return false; }
   return true;
+}
+
+// Called when tee i is still holding earlier output after the wait in capture_stop. What the
+// process writes from now on must not reach the destination ahead of that output, so it goes
+// into a new pipe read by a relay that waits for the tee to exit (EOF on tee_done) and only
+// then copies the pipe to the original descriptor. Like tee -i, the relay ignores SIGINT.
+// The relay runs until the process closes its output, normally at exit. If it cannot be
+// started, for example without sh on PATH, the direct descriptors stay in place.
+void relay_after_tee(OutputCapture *c, int i) {
+  if (c->tee_done[i] < 0 || c->saved[i] < 0 || c->saved[1] < 0) return;
+  int p[2];
+  if (!cloexec_pipe(p)) return;
+  char a0[] = "sh", a1[] = "-c", a2[] = "trap '' INT; read -r x <&3; exec 3<&-; exec cat";
+  char *argv[] = {a0, a1, a2, nullptr};
+  pid_t pid;
+  if (spawn_relay(argv, p[0], c->saved[i], c->saved[1], c->tee_done[i], false, &pid) == 0) {
+    dup2(p[1], i + 1);
+    if (c->shared) dup2(p[1], 2);
+  }
+  close_fd(p[0]);
+  close_fd(p[1]);
 }
 
 enum class Destination { kSeparate, kShared, kAmbiguous };
@@ -112,14 +173,18 @@ bool capture_start(OutputCapture *c, const std::string &dir, std::string *err) {
     *err = "stdout and stderr are two separate opens of the same file, and a copy would change what lands in it";
     return false;
   }
-  c->path = base + "/nccl-tests-output-" + std::to_string((int)getpid()) + ".log";
-  int f = open(c->path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  // A random suffix, not only the PID: processes on different nodes can share dir and have
+  // the same PID, and a crashed process leaves its file behind for a later one with its PID.
+  // mkostemp creates the file with mode 0600 and fails rather than reuse a name.
+  c->path = base + "/nccl-tests-output-" + std::to_string((int)getpid()) + "-XXXXXX";
+  int f = mkostemp(&c->path[0], O_CLOEXEC);
   if (f < 0) { *err = "cannot create " + c->path + ": " + strerror(errno); c->path.clear(); return false; }
   close(f);
   fflush(stdout);
   fflush(stderr);
   keep_terminal_line_buffering();
   const bool shared = dest == Destination::kShared;
+  c->shared = shared;
   const int npipes = shared ? 1 : 2;
   int pipes[2][2] = {{-1, -1}, {-1, -1}};
   bool ok = true;
@@ -134,8 +199,14 @@ bool capture_start(OutputCapture *c, const std::string &dir, std::string *err) {
   }
   // tee's own error messages go to the original stderr. With a shared destination one tee
   // writes to the original stdout, which is the same place as stderr.
-  for (int i = 0; i < npipes && ok; ++i)
-    ok = spawn_tee(pipes[i][0], c->saved[i], c->saved[1], c->path, &c->tee_pid[i], err);
+  for (int i = 0; i < npipes && ok; ++i) {
+    // Only the tee keeps the write end of this pipe, so tee_done[i] reads EOF when it exits.
+    int done[2];
+    if (!cloexec_pipe(done)) { *err = "cannot create a pipe"; ok = false; break; }
+    c->tee_done[i] = done[0];
+    ok = spawn_tee(pipes[i][0], c->saved[i], c->saved[1], done[1], c->path, &c->tee_pid[i], err);
+    close_fd(done[1]);
+  }
   if (ok) {
     for (int fd = 1; fd <= 2 && ok; ++fd) {
       int w = pipes[shared ? 0 : fd - 1][1];
@@ -188,8 +259,10 @@ bool capture_stop(OutputCapture *c, int wait_ms) {
       }
       if (waited >= wait_ms) {
         // Still passing output to a slow consumer. Never kill it: that would drop output the
-        // user should see. It finishes on its own; the copy is reported as incomplete.
+        // user should see. It finishes on its own; the copy is reported as incomplete. The
+        // descriptors are direct again by now, so later output is put behind this tee.
         complete = false;
+        relay_after_tee(c, i);
         break;
       }
       struct timespec ts = {0, 10 * 1000 * 1000};
@@ -198,7 +271,7 @@ bool capture_stop(OutputCapture *c, int wait_ms) {
     }
     c->tee_pid[i] = -1;
   }
-  for (int i = 0; i < 2; ++i) close_fd(c->saved[i]);
+  for (int i = 0; i < 2; ++i) { close_fd(c->saved[i]); close_fd(c->tee_done[i]); }
   return complete;
 }
 

@@ -306,6 +306,45 @@ check "scrub: no credential reaches the endpoint"   'f=$(ls "$WORK"/m.artifact.n
 check "scrub: credentials are marked as redacted"   'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && grep -q "AWS_SECRET_ACCESS_KEY=<redacted>" "$f" && grep -q "https://bob:<redacted>@example.com/data" "$f" && grep -q "^<redacted private key>$" "$f"'
 check "scrub: ordinary lines are unchanged"         'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && grep -qxF "NCCL INFO comm 0x5555 rank 0 nranks 8 cudaDev 0 nvmlDev 0 busId 18000 - Init COMPLETE" "$f" && grep -qxF "NCCL INFO NCCL_IB_PKEY=0x8001 kept as a setting" "$f" && grep -qxF "NCCL INFO task-runner sk-learn monkey 5 done" "$f"'
 check "scrub: the count is in the status row"       'r=$(rows ctx nccl-test-config log_status redactions) && [[ ${r%.0} == 7 ]]'
+# Values with a structure of their own inside a sensitive assignment: an escaped quote, a key
+# block over several lines (bare, quoted, and with escaped newlines), and a scheme with a token.
+cat > "$WORK/sec2.$SHORT.log" <<'SECRETS'
+DB_PASSWORD="prefix\"still-secret-1" next1
+TLS_PRIVATE_KEY=-----BEGIN RSA PRIVATE KEY-----
+MIIEunquotedkeybody2
+-----END RSA PRIVATE KEY-----
+after the bare key
+SIGNING_KEY="-----BEGIN EC PRIVATE KEY-----
+MHcquotedkeybody3
+-----END EC PRIVATE KEY-----"
+after the quoted key
+ESCAPED_KEY="-----BEGIN PRIVATE KEY-----\nMIIescapedkeybody4\n-----END PRIVATE KEY-----\n" next4
+API_AUTH=Bearer opaque-token-5 next5
+PROXY_AUTH=Basic dXNlcjpwYXNzd29yZDY= next6
+CLIENT_CERT_KEY=-----BEGIN CERTIFICATE-----
+MIIcertbody7
+-----END CERTIFICATE-----
+EMPTY_TOKEN= next8
+NCCL INFO a plain line stays
+SECRETS
+cat > "$WORK/sec2.expected" <<'EXPECTED'
+DB_PASSWORD=<redacted> next1
+TLS_PRIVATE_KEY=<redacted>
+after the bare key
+SIGNING_KEY=<redacted>
+after the quoted key
+ESCAPED_KEY=<redacted> next4
+API_AUTH=<redacted> next5
+PROXY_AUTH=<redacted> next6
+CLIENT_CERT_KEY=<redacted>
+EMPTY_TOKEN= next8
+NCCL INFO a plain line stays
+EXPECTED
+reset_mock
+run l2t NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/sec2.%h.log"
+check "scrub: escaped quotes, key blocks and scheme tokens in assignments" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && cmp -s "$f" "$WORK/sec2.expected"'
+check "scrub: no part of those values reaches the endpoint" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && ! grep -qE "still-secret|keybody|opaque-token|dXNlcjpwYXNzd29yZDY|certbody" "$f"'
+check "scrub: one redaction per assignment"         'r=$(rows ctx nccl-test-config log_status redactions) && [[ ${r%.0} == 7 ]]'
 reset_mock
 run l3 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "no artifact endpoint: only the results are sent" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(npaths) -eq 1 ]]'
@@ -380,6 +419,35 @@ reset_mock
 run c10 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" PATH="$WORK/badtee:$PATH"
 check "output copy: a tee that exits nonzero is copy_incomplete" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
 check "output copy: a failed tee still passes stdout through" 'cmp -s "$WORK/l1.out" "$WORK/c10.out"'
+# Under a file size limit the copy can reach the limit while the test is still printing. tee
+# must survive that, or the test's next write would have no reader. The limit applies to the
+# test and its tee only: stdout is a pipe to a cat outside it.
+run c11ref NCCL_TESTS_REPORT_URL="$URL" FAKE_CHATTER=100
+reset_mock
+( ulimit -f 1; exec env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" FAKE_CHATTER=100 \
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 2>/dev/null ) | cat >"$WORK/c11.out"
+RC=${PIPESTATUS[0]}
+check "output copy: a file size limit leaves the test and its stdout whole" '[[ $RC -eq 0 ]] && cmp -s "$WORK/c11ref.out" "$WORK/c11.out"'
+check "output copy: a copy cut by the file size limit is copy_incomplete" '[[ $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
+# A file that already has this PID in its name, left by a crashed process or made by a process
+# with the same PID on another node that shares TMPDIR, must not turn the copy off.
+reset_mock
+env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" BIN="$BIN" \
+    bash -c ': > "$TMPDIR/nccl-tests-output-$$.log"; : > "$TMPDIR/nccl-tests-output-$$"; exec "$BIN" all_reduce_perf -b 8 -e 1G -g 4' >"$WORK/c12.out" 2>"$WORK/c12.err"
+check "output copy: an existing file with the same PID does not stop the copy" '[[ $(nartifacts) -eq 1 && $(statuses) == delivered && $(ls -A "$WORK/tmpc" | wc -l) -eq 2 ]]'
+rm -f "$WORK"/tmpc/*
+# A tee that is still holding earlier output when the copy stops, as with a slow consumer.
+# What the test prints afterwards must not reach the destination ahead of it.
+mkdir -p "$WORK/slowtee"
+printf '#!/bin/sh\nsleep 3\nexec cat\n' > "$WORK/slowtee/tee"
+chmod +x "$WORK/slowtee/tee"
+reset_mock
+env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" PATH="$WORK/slowtee:$PATH" \
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 >"$WORK/c13.out" 2>&1
+RC=$?
+sleep 2  # the slow tee and the relay behind it finish after the test has exited
+check "output copy: output after a tee that is still draining keeps its order" '[[ $RC -eq 0 ]] && cmp -s "$WORK/l1.out" "$WORK/c13.out"'
+check "output copy: a tee still draining is copy_incomplete" '[[ $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
 reset_mock
 run l7 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/nope.%h.log"
 check "status: a missing debug file"               '[[ $(statuses) == missing && $(nartifacts) -eq 0 ]]'
