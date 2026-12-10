@@ -159,6 +159,8 @@ the log is handled, and sends that copy as `nccl-output-<host>-<pid>.log` instea
 - tee runs with `SIGXFSZ` blocked. Under a file size limit (`ulimit -f`) that the copy reaches,
   its append fails instead of the signal ending it, so it keeps passing output through, and
   the copy is `copy_incomplete`.
+- The helpers' own messages go to `/dev/null`, so a tee that cannot append prints nothing into
+  the user's stderr. The failure shows as `copy_incomplete`.
 - When stdout and stderr are two separate opens of the same file, as in `>log 2>log`, no copy
   is kept and the status is `no_debug_file`. Their writes overwrite each other through two
   offsets, and a copy could not leave that file as the program would. `>log 2>&1` is one open
@@ -187,8 +189,10 @@ before it sends it, in one pass over the text. What is replaced:
 - the password in a URL, as in `https://user:<redacted>@host`
 - the value of `NAME=value` when the name is one the environment filter drops (see
   [Recorded environment variables](#recorded-environment-variables)), as in an environment
-  dump or a `--password=...` flag. A quoted value ends at its closing quote, and `\"` inside
-  it does not end it. A value that is a PEM block is replaced through its END line, also over
+  dump or a `--password=...` flag. A quoted value ends at its closing quote, also on a later
+  line, and `\"` inside it does not end it; a quote that is never closed ends at the line end.
+  A line that starts with the name, alone or after `export `, as `env` prints it, is replaced
+  to the line end, spaces included. A value that is a PEM block is replaced through its END line, also over
   several lines, and a value that starts with `Bearer ` or `Basic ` includes the token after it
 
 Each one becomes `<redacted>`, and everything else is sent byte for byte. The number replaced is

@@ -319,12 +319,17 @@ MHcquotedkeybody3
 -----END EC PRIVATE KEY-----"
 after the quoted key
 ESCAPED_KEY="-----BEGIN PRIVATE KEY-----\nMIIescapedkeybody4\n-----END PRIVATE KEY-----\n" next4
-API_AUTH=Bearer opaque-token-5 next5
-PROXY_AUTH=Basic dXNlcjpwYXNzd29yZDY= next6
+run --api-auth=Bearer opaque-token-5 next5
+run --proxy-auth=Basic dXNlcjpwYXNzd29yZDY= next6
 CLIENT_CERT_KEY=-----BEGIN CERTIFICATE-----
 MIIcertbody7
 -----END CERTIFICATE-----
-EMPTY_TOKEN= next8
+note EMPTY_TOKEN= next8
+DB_PASSWORD=correct horse battery staple9
+export SMTP_PASSWORD=another spaced secret10
+MULTI_SECRET="first line secret11
+second line secret11" next11
+NCCL INFO said PASS="unclosed and the line ends
 NCCL INFO a plain line stays
 SECRETS
 cat > "$WORK/sec2.expected" <<'EXPECTED'
@@ -334,17 +339,26 @@ after the bare key
 SIGNING_KEY=<redacted>
 after the quoted key
 ESCAPED_KEY=<redacted> next4
-API_AUTH=<redacted> next5
-PROXY_AUTH=<redacted> next6
+run --api-auth=<redacted> next5
+run --proxy-auth=<redacted> next6
 CLIENT_CERT_KEY=<redacted>
-EMPTY_TOKEN= next8
+note EMPTY_TOKEN= next8
+DB_PASSWORD=<redacted>
+export SMTP_PASSWORD=<redacted>
+MULTI_SECRET=<redacted> next11
+NCCL INFO said PASS=<redacted>
 NCCL INFO a plain line stays
 EXPECTED
 reset_mock
 run l2t NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/sec2.%h.log"
 check "scrub: escaped quotes, key blocks and scheme tokens in assignments" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && cmp -s "$f" "$WORK/sec2.expected"'
-check "scrub: no part of those values reaches the endpoint" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && ! grep -qE "still-secret|keybody|opaque-token|dXNlcjpwYXNzd29yZDY|certbody" "$f"'
-check "scrub: one redaction per assignment"         'r=$(rows ctx nccl-test-config log_status redactions) && [[ ${r%.0} == 7 ]]'
+check "scrub: no part of those values reaches the endpoint" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && ! grep -qE "still-secret|keybody|opaque-token|dXNlcjpwYXNzd29yZDY|certbody|horse|spaced|secret11|unclosed" "$f"'
+check "scrub: one redaction per assignment"         'r=$(rows ctx nccl-test-config log_status redactions) && [[ ${r%.0} == 11 ]]'
+# A long eyJ word without a dot is not a JWT. Many of them must not make the scan slow.
+python3 -c "import sys;open(sys.argv[1],'w').write(('eyJ'+'A'*60+' ')*30000)" "$WORK/eyj.$SHORT.log"
+reset_mock
+run l2u NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/eyj.%h.log"
+check "scrub: many dot-free eyJ words stay quick (<3 s) and unchanged" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && cmp -s "$f" "$WORK/eyj.$SHORT.log" && python3 -c "import sys; sys.exit(0 if $ELAPSED < 3 else 1)"'
 reset_mock
 run l3 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "no artifact endpoint: only the results are sent" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(npaths) -eq 1 ]]'
@@ -424,9 +438,13 @@ check "output copy: a failed tee still passes stdout through" 'cmp -s "$WORK/l1.
 # test and its tee only: stdout is a pipe to a cat outside it.
 run c11ref NCCL_TESTS_REPORT_URL="$URL" FAKE_CHATTER=100
 reset_mock
+mkfifo "$WORK/c11.fifo"
+cat "$WORK/c11.fifo" >"$WORK/c11.err" &
 ( ulimit -f 1; exec env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" FAKE_CHATTER=100 \
-    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 2>/dev/null ) | cat >"$WORK/c11.out"
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 2>"$WORK/c11.fifo" ) | cat >"$WORK/c11.out"
 RC=${PIPESTATUS[0]}
+wait $!
+check "output copy: tee's own error message stays out of stderr" '[[ ! -s "$WORK/c11.err" ]]'
 check "output copy: a file size limit leaves the test and its stdout whole" '[[ $RC -eq 0 ]] && cmp -s "$WORK/c11ref.out" "$WORK/c11.out"'
 check "output copy: a copy cut by the file size limit is copy_incomplete" '[[ $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
 # A file that already has this PID in its name, left by a crashed process or made by a process

@@ -84,7 +84,7 @@ size_t token_at(const std::string &s, size_t i) {
     while (j < s.size() && is_token_char(s[j])) ++j;
     if (j - i - n < t.min_rest) continue;
     // A JWT is three base64url parts separated by dots.
-    if (t.prefix[0] == 'e' && s.find('.', i) >= j) continue;
+    if (t.prefix[0] == 'e' && !memchr(s.data() + i, '.', j - i)) continue;
     return j - i;
   }
   return 0;
@@ -114,12 +114,20 @@ size_t pem_block_end(const std::string &s, size_t i, bool any_block) {
   return (close == std::string::npos || close >= end_eol) ? end_eol : close + 5;
 }
 
-// The index just past the next `quote` on the line, searching from i, or npos when the line
-// has none. A backslash escapes the character after it, so \" does not end a quoted value.
+// The index just past the next `quote`, searching from i, or npos when there is none. A quoted
+// value may run over several lines, so the search does not stop at a line end. A backslash
+// escapes the character after it, so \" does not end a quoted value.
 size_t after_closing_quote(const std::string &s, size_t i, char quote) {
-  size_t eol = line_end(s, i);
-  while (i < eol && s[i] != quote) i += (s[i] == '\\' && i + 1 < eol) ? 2 : 1;
-  return i < eol ? i + 1 : std::string::npos;
+  const size_t n = s.size();
+  while (i < n && s[i] != quote) i += (s[i] == '\\' && i + 1 < n) ? 2 : 1;
+  return i < n ? i + 1 : std::string::npos;
+}
+
+// True when the name at i opens its line, alone or after `export `, as in the output of env
+// or a sourced file. The value of such a line runs to the line end, spaces included.
+bool opens_line(const std::string &s, size_t i) {
+  if (i >= 7 && s.compare(i - 7, 7, "export ") == 0) i -= 7;
+  return i == 0 || s[i - 1] == '\n';
 }
 
 }  // namespace
@@ -228,18 +236,22 @@ std::string scrub_log(const std::string &in, size_t *redactions) {
         const size_t v = quoted ? k + 1 : k;  // where the value itself starts
         size_t stop;
         // The value is taken whole before any other rule looks at it, so a value with a
-        // structure of its own must be measured here: a PEM block runs over several lines,
-        // and "Bearer token" or "Basic token" has a space inside it.
+        // structure of its own must be measured here: a PEM block or a quoted value can run
+        // over several lines, a line of its own as in env output runs to the line end, and
+        // "Bearer token" or "Basic token" has a space inside it. A quote that is never
+        // closed ends the value at the line end, so one stray quote cannot blank the log.
         size_t pem = v < n ? pem_block_end(in, v, true) : std::string::npos;
         if (pem != std::string::npos) {
           stop = pem;
           if (quoted) {
             size_t q = after_closing_quote(in, stop, in[k]);
-            if (q != std::string::npos) stop = q;
+            if (q != std::string::npos && q <= line_end(in, stop) + 1) stop = q;
           }
         } else if (quoted) {
           size_t q = after_closing_quote(in, v, in[k]);
           stop = q == std::string::npos ? line_end(in, v) : q;
+        } else if (opens_line(in, i)) {
+          stop = line_end(in, k);
         } else {
           stop = k;
           const size_t scheme = starts_with_ci(in, k, "bearer ") ? 7 : starts_with_ci(in, k, "basic ") ? 6 : 0;
