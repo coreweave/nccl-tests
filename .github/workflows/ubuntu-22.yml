@@ -22,7 +22,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 12.6.3-devel-ubuntu22.04
       cuda-version: "12.6.3"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda12"
 
   cu128:
@@ -33,7 +33,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 12.8.2-devel-ubuntu22.04
       cuda-version: "12.8.2"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda12"
 
   cu129:
@@ -44,7 +44,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 12.9.2-devel-ubuntu22.04
       cuda-version: "12.9.2"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda12"
 
   cu130:
@@ -55,7 +55,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 13.0.3-devel-ubuntu22.04
       cuda-version: "13.0.3"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda13"
 
   cu131:
@@ -66,7 +66,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 13.1.2-devel-ubuntu22.04
       cuda-version: "13.1.2"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda13"
 
   cu132:
@@ -78,7 +78,7 @@ jobs:
       base-tag: 19759b8-13.2.2-devel-ubuntu22.04
       output-tag: 13.2.2-devel-ubuntu22.04
       cuda-version: "13.2.2"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda13"
 
   cu133:
@@ -89,7 +89,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 13.3.1-devel-ubuntu22.04
       cuda-version: "13.3.1"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda13"
 
   cu134:
@@ -100,7 +100,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 13.4.3-devel-ubuntu22.04
       cuda-version: "13.4.3"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda13"
 
   cu135:
@@ -111,7 +111,7 @@ jobs:
       base-image: nvidia/cuda
       base-tag: 13.5.0-devel-ubuntu22.04
       cuda-version: "13.5.0"
-      nccl-version: 2.32.6-1
+      nccl-version: 2.32.7-1
       hpcx-distribution: "hpcx-v2.51-gcc-doca_ofed-ubuntu22.04-cuda13"
 
   comment:
