@@ -283,7 +283,82 @@ check "logs: artifact shares the results run id"    'id=$(results_run_id) && [[ 
 check "logs: debug file named by host and pid"      'grep -qE "/artifacts/nccl-debug-${SHORT//[^A-Za-z0-9_-]/_}-[0-9]+\.log$" "$WORK/m.artifacts"'
 check "logs: debug file body is the file"           'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && cmp -s "$f" "$WORK/dbg.$SHORT.log"'
 check "logs: results carry the status"              '[[ $(statuses) == delivered && $(rows ctx nccl-test-config log_status source) == logs ]]'
+check "scrub: a clean log has zero redactions"     'r=$(rows ctx nccl-test-config log_status redactions) && [[ ${r%.0} == 0 ]]'
 check "logs: stdout unchanged"                      'cmp -s "$WORK/l1.out" "$WORK/l2.out"'
+cat > "$WORK/sec.$SHORT.log" <<'SECRETS'
+NCCL INFO comm 0x5555 rank 0 nranks 8 cudaDev 0 nvmlDev 0 busId 18000 - Init COMPLETE
+NCCL INFO NCCL_IB_PKEY=0x8001 kept as a setting
+export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYsecretAAAA
+pushing with ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab now
+Authorization: Basic dXNlcjpodW50ZXIy
+fetching https://bob:hunter2pass@example.com/data
+key id AKIAIOSFODNN7SECRETX in use
+./run --db-password="s3cret value" --size 8
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAsecretkeymaterial
+-----END RSA PRIVATE KEY-----
+NCCL INFO task-runner sk-learn monkey 5 done
+SECRETS
+reset_mock
+run l2s NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/sec.%h.log"
+check "scrub: the log is still delivered"           '[[ $(nartifacts) -eq 1 && $(statuses) == delivered ]]'
+check "scrub: no credential reaches the endpoint"   'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && ! grep -qE "wJalrXUtnFEMI|ghp_ABCDEF|dXNlcjpodW50ZXIy|hunter2pass|AKIAIOSFODNN7SECRETX|s3cret|secretkeymaterial" "$f"'
+check "scrub: credentials are marked as redacted"   'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && grep -q "AWS_SECRET_ACCESS_KEY=<redacted>" "$f" && grep -q "https://bob:<redacted>@example.com/data" "$f" && grep -q "^<redacted private key>$" "$f"'
+check "scrub: ordinary lines are unchanged"         'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && grep -qxF "NCCL INFO comm 0x5555 rank 0 nranks 8 cudaDev 0 nvmlDev 0 busId 18000 - Init COMPLETE" "$f" && grep -qxF "NCCL INFO NCCL_IB_PKEY=0x8001 kept as a setting" "$f" && grep -qxF "NCCL INFO task-runner sk-learn monkey 5 done" "$f"'
+check "scrub: the count is in the status row"       'r=$(rows ctx nccl-test-config log_status redactions) && [[ ${r%.0} == 7 ]]'
+# Values with a structure of their own inside a sensitive assignment: an escaped quote, a key
+# block over several lines (bare, quoted, and with escaped newlines), and a scheme with a token.
+cat > "$WORK/sec2.$SHORT.log" <<'SECRETS'
+DB_PASSWORD="prefix\"still-secret-1" next1
+TLS_PRIVATE_KEY=-----BEGIN RSA PRIVATE KEY-----
+MIIEunquotedkeybody2
+-----END RSA PRIVATE KEY-----
+after the bare key
+SIGNING_KEY="-----BEGIN EC PRIVATE KEY-----
+MHcquotedkeybody3
+-----END EC PRIVATE KEY-----"
+after the quoted key
+ESCAPED_KEY="-----BEGIN PRIVATE KEY-----\nMIIescapedkeybody4\n-----END PRIVATE KEY-----\n" next4
+run --api-auth=Bearer opaque-token-5 next5
+run --proxy-auth=Basic dXNlcjpwYXNzd29yZDY= next6
+CLIENT_CERT_KEY=-----BEGIN CERTIFICATE-----
+MIIcertbody7
+-----END CERTIFICATE-----
+note EMPTY_TOKEN= next8
+DB_PASSWORD=correct horse battery staple9
+export SMTP_PASSWORD=another spaced secret10
+MULTI_SECRET="first line secret11
+second line secret11" next11
+NCCL INFO said PASS="unclosed and the line ends
+NCCL INFO a plain line stays
+SECRETS
+cat > "$WORK/sec2.expected" <<'EXPECTED'
+DB_PASSWORD=<redacted> next1
+TLS_PRIVATE_KEY=<redacted>
+after the bare key
+SIGNING_KEY=<redacted>
+after the quoted key
+ESCAPED_KEY=<redacted> next4
+run --api-auth=<redacted> next5
+run --proxy-auth=<redacted> next6
+CLIENT_CERT_KEY=<redacted>
+note EMPTY_TOKEN= next8
+DB_PASSWORD=<redacted>
+export SMTP_PASSWORD=<redacted>
+MULTI_SECRET=<redacted> next11
+NCCL INFO said PASS=<redacted>
+NCCL INFO a plain line stays
+EXPECTED
+reset_mock
+run l2t NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/sec2.%h.log"
+check "scrub: escaped quotes, key blocks and scheme tokens in assignments" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && cmp -s "$f" "$WORK/sec2.expected"'
+check "scrub: no part of those values reaches the endpoint" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && ! grep -qE "still-secret|keybody|opaque-token|dXNlcjpwYXNzd29yZDY|certbody|horse|spaced|secret11|unclosed" "$f"'
+check "scrub: one redaction per assignment"         'r=$(rows ctx nccl-test-config log_status redactions) && [[ ${r%.0} == 11 ]]'
+# A long eyJ word without a dot is not a JWT. Many of them must not make the scan slow.
+python3 -c "import sys;open(sys.argv[1],'w').write(('eyJ'+'A'*60+' ')*30000)" "$WORK/eyj.$SHORT.log"
+reset_mock
+run l2u NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/eyj.%h.log"
+check "scrub: many dot-free eyJ words stay quick (<3 s) and unchanged" 'f=$(ls "$WORK"/m.artifact.nccl-debug-*.log) && cmp -s "$f" "$WORK/eyj.$SHORT.log" && python3 -c "import sys; sys.exit(0 if $ELAPSED < 3 else 1)"'
 reset_mock
 run l3 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "no artifact endpoint: only the results are sent" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(npaths) -eq 1 ]]'
@@ -303,8 +378,94 @@ reset_mock
 run l5 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/dbg.%h.log" FAKE_PEER_PAYLOAD="$WORK/peer.payload"
 check "peer: rank 0 records every process's status"     '[[ $(statuses) == "delivered delivered" && $(rows count nccl-test-config log_status) -eq 2 ]]'
 reset_mock
-run l6 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" FAKE_PEER_PAYLOAD="$WORK/peer.payload"
-check "status: a process without NCCL_DEBUG_FILE"       '[[ $(statuses) == "delivered no_debug_file" ]]'
+run l6 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" FAKE_PEER_PAYLOAD="$WORK/peer.payload" NCCL_TESTS_REPORT_CAPTURE_OUTPUT=0
+check "status: no NCCL_DEBUG_FILE and the output copy off" '[[ $(statuses) == "delivered no_debug_file" ]]'
+# Output copy: with log upload on and no NCCL_DEBUG_FILE, each process sends a copy of its own
+# stdout and stderr, and what the user sees does not change.
+mkdir -p "$WORK/tmpc"
+reset_mock
+run c1 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_TESTS_REPORT_DEBUG=1 TMPDIR="$WORK/tmpc"
+check "output copy: sent as nccl-output-<host>-<pid>.log" '[[ $RC -eq 0 && $(nartifacts) -eq 1 && $(statuses) == delivered ]] && grep -qE "/artifacts/nccl-output-${SHORT//[^A-Za-z0-9_-]/_}-[0-9]+\.log$" "$WORK/m.artifacts"'
+check "output copy: holds the test's stdout"       'f=$(ls "$WORK"/m.artifact.nccl-output-*.log) && grep -q "^# Collective test starting: all_reduce_perf" "$f"'
+check "output copy: holds stderr too"              'f=$(ls "$WORK"/m.artifact.nccl-output-*.log) && grep -q "nccl-tests-ext" "$f"'
+check "output copy: stdout unchanged"              'cmp -s "$WORK/l1.out" "$WORK/c1.out"'
+check "output copy: stderr still reaches stderr"   'grep -q "keeping a copy of stdout and stderr" "$WORK/c1.err"'
+check "output copy: no temporary file left"        '[[ -z $(ls -A "$WORK/tmpc") ]]'
+check "output copy: no log content in the results" '! grep -q "Collective test starting" "$WORK/m.body"'
+reset_mock
+run c2 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" NCCL_TESTS_REPORT_CAPTURE_OUTPUT=0
+check "output copy: off with NCCL_TESTS_REPORT_CAPTURE_OUTPUT=0" '[[ $(nartifacts) -eq 0 && $(statuses) == no_debug_file && -z $(ls -A "$WORK/tmpc") ]]'
+reset_mock
+run c3 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc"
+check "output copy: never without NCCL_TESTS_REPORT_LOGS=1" '[[ $(nartifacts) -eq 0 && -z $(ls -A "$WORK/tmpc") ]]'
+reset_mock
+run c4 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" FAKE_NO_END=1
+check "output copy: sent at finalize without process_end" '[[ $RC -eq 0 && $(nartifacts) -eq 1 && -z $(ls -A "$WORK/tmpc") ]]'
+reset_mock
+run c5 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" PATH=/nonexistent
+check "output copy: without tee the test still runs" '[[ $RC -eq 0 && $(npaths) -eq 1 && $(statuses) == no_debug_file ]] && cmp -s "$WORK/l1.out" "$WORK/c5.out"'
+reset_mock
+run c6 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" FAKE_CRASH=1
+sleep 0.5  # tee drains the pipe after the crash
+check "output copy: a crash still shows its last lines" '[[ $RC -ne 0 ]] && grep -q "fake last words before a crash" "$WORK/c6.out"'
+rm -f "$WORK"/tmpc/*  # a crashed process cannot remove its copy
+mkdir -p "$WORK/-dash"
+reset_mock
+( cd "$WORK" && BIN="$OLDPWD/build/fake_run" && run c7 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="-dash" )
+check "output copy: a TMPDIR starting with - is a path, not an option" '[[ $(nartifacts) -eq 1 && $(statuses) == delivered && -z $(ls -A "$WORK/-dash") ]]'
+reset_mock
+env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_TESTS_REPORT_DEBUG=1 TMPDIR="$WORK/tmpc" \
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 >"$WORK/c8.both" 2>&1
+check "output copy: shared stdout and stderr keep their order" 'f=$(ls "$WORK"/m.artifact.nccl-output-*.log) && [[ -s $f ]] && python3 -c "import sys;c=open(sys.argv[1],\"rb\").read();b=open(sys.argv[2],\"rb\").read();sys.exit(0 if c in b and b\"nccl-tests-ext\" in c and b\"Collective test starting\" in c else 1)" "$f" "$WORK/c8.both"'
+reset_mock
+# Two separate opens of one file: each has its own offset, so the program's writes overwrite
+# each other there. A copy through tee could not reproduce that, so none is kept.
+env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_TESTS_REPORT_DEBUG=1 TMPDIR="$WORK/tmpc" \
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 >"$WORK/c9.same" 2>"$WORK/c9.same"
+RC=$?
+check "output copy: separate opens of one file are not copied" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(statuses) == no_debug_file && -z $(ls -A "$WORK/tmpc") ]]'
+# A tee that passes the output through but exits nonzero, as on a full $TMPDIR, leaves a copy
+# that cannot be trusted: it is not sent, and what the user sees is unchanged.
+mkdir -p "$WORK/badtee"
+printf '#!/bin/sh\ncat\nexit 1\n' > "$WORK/badtee/tee"
+chmod +x "$WORK/badtee/tee"
+reset_mock
+run c10 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" PATH="$WORK/badtee:$PATH"
+check "output copy: a tee that exits nonzero is copy_incomplete" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
+check "output copy: a failed tee still passes stdout through" 'cmp -s "$WORK/l1.out" "$WORK/c10.out"'
+# Under a file size limit the copy can reach the limit while the test is still printing. tee
+# must survive that, or the test's next write would have no reader. The limit applies to the
+# test and its tee only: stdout is a pipe to a cat outside it.
+run c11ref NCCL_TESTS_REPORT_URL="$URL" FAKE_CHATTER=100
+reset_mock
+mkfifo "$WORK/c11.fifo"
+cat "$WORK/c11.fifo" >"$WORK/c11.err" &
+( ulimit -f 1; exec env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" FAKE_CHATTER=100 \
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 2>"$WORK/c11.fifo" ) | cat >"$WORK/c11.out"
+RC=${PIPESTATUS[0]}
+wait $!
+check "output copy: tee's own error message stays out of stderr" '[[ ! -s "$WORK/c11.err" ]]'
+check "output copy: a file size limit leaves the test and its stdout whole" '[[ $RC -eq 0 ]] && cmp -s "$WORK/c11ref.out" "$WORK/c11.out"'
+check "output copy: a copy cut by the file size limit is copy_incomplete" '[[ $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
+# A file that already has this PID in its name, left by a crashed process or made by a process
+# with the same PID on another node that shares TMPDIR, must not turn the copy off.
+reset_mock
+env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" BIN="$BIN" \
+    bash -c ': > "$TMPDIR/nccl-tests-output-$$.log"; : > "$TMPDIR/nccl-tests-output-$$"; exec "$BIN" all_reduce_perf -b 8 -e 1G -g 4' >"$WORK/c12.out" 2>"$WORK/c12.err"
+check "output copy: an existing file with the same PID does not stop the copy" '[[ $(nartifacts) -eq 1 && $(statuses) == delivered && $(ls -A "$WORK/tmpc" | wc -l) -eq 2 ]]'
+rm -f "$WORK"/tmpc/*
+# A tee that is still holding earlier output when the copy stops, as with a slow consumer.
+# What the test prints afterwards must not reach the destination ahead of it.
+mkdir -p "$WORK/slowtee"
+printf '#!/bin/sh\nsleep 3\nexec cat\n' > "$WORK/slowtee/tee"
+chmod +x "$WORK/slowtee/tee"
+reset_mock
+env NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" TMPDIR="$WORK/tmpc" PATH="$WORK/slowtee:$PATH" \
+    "$BIN" all_reduce_perf -b 8 -e 1G -g 4 >"$WORK/c13.out" 2>&1
+RC=$?
+sleep 2  # the slow tee and the relay behind it finish after the test has exited
+check "output copy: output after a tee that is still draining keeps its order" '[[ $RC -eq 0 ]] && cmp -s "$WORK/l1.out" "$WORK/c13.out"'
+check "output copy: a tee still draining is copy_incomplete" '[[ $(nartifacts) -eq 0 && $(statuses) == copy_incomplete && -z $(ls -A "$WORK/tmpc") ]]'
 reset_mock
 run l7 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/nope.%h.log"
 check "status: a missing debug file"               '[[ $(statuses) == missing && $(nartifacts) -eq 0 ]]'

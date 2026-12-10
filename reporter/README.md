@@ -121,8 +121,9 @@ Environment variables override the build-time defaults.
 | `NCCL_TESTS_REPORT_ARTIFACT_HOSTS` | Candidate artifact hosts, comma separated, tried in order inside a cluster. |
 | `NCCL_TESTS_REPORT_LOG_MAX_MIB` | Largest log the artifact endpoint is sent, in MiB. Default 64, at most 256. A larger one is not sent. |
 | `NCCL_TESTS_REPORT_LOG_MAX_TIME` | Seconds per upload. Default 30. |
+| `NCCL_TESTS_REPORT_CAPTURE_OUTPUT=0` | With log upload on and no `NCCL_DEBUG_FILE`, do not keep a copy of stdout and stderr. See below. |
 
-Behavior. The reporter never changes stdout, stderr or the exit code. It makes one attempt
+Behavior. The reporter never changes what stdout and stderr show, or the exit code. It makes one attempt
 with short timeouts and no retries. Only the writer rank sends. No URL means no work at all.
 Name resolution of the candidate hosts shares one deadline, the connect timeout. Zero
 timeouts fall back to the defaults. A run that produces more than 4096 result lines, such as
@@ -132,11 +133,71 @@ timeouts fall back to the defaults. A run that produces more than 4096 result li
 
 With `NCCL_TESTS_REPORT_LOGS=1` on an active reporter, every process sends the NCCL debug log
 the user already asked NCCL to write, `NCCL_DEBUG_FILE` with `%h`, `%p` and `%%` expanded as
-NCCL does. NCCL writes that file only when `NCCL_DEBUG` is `WARN` or more verbose. Nothing
-changes where NCCL or the test writes its output, and no other file is read. The `-J` output
-file is never sent, since it holds the whole environment of the process.
+NCCL does. NCCL writes that file only when `NCCL_DEBUG` is `WARN` or more verbose. The `-J`
+output file is never sent, since it holds the whole environment of the process.
+
+Without `NCCL_DEBUG_FILE`, NCCL writes its debug lines to stdout. So that they can still be
+sent, each process keeps a copy of its own stdout and stderr from `nccl_tests_ext_init` until
+the log is handled, and sends that copy as `nccl-output-<host>-<pid>.log` instead.
+
+- A pipe replaces fd 1 and fd 2, and a `tee -a -i --` child passes every byte through to the
+  original descriptor and appends it to a file in `$TMPDIR` (else `/tmp`), readable only by the
+  user. The file name ends in a random suffix, so processes that share `$TMPDIR` across nodes,
+  or a file left by a crashed process, never collide. When stdout and stderr go to the same place, such as a terminal or `>log 2>&1`, they
+  share one pipe and one tee, so their order is exact. When they go to different places, each
+  has its own, and only the interleaving inside the copy can differ. What the terminal,
+  `mpirun`, Slurm or the pod log shows is unchanged in content, order and destination. A
+  terminal stdout that has not been written yet is set to line buffering first, the mode it
+  would have had.
+- A tee still passing output to a slow consumer is never stopped early; the copy is then not
+  sent and its status is `copy_incomplete`. The same happens when a tee exits nonzero, for
+  example because it could not append to a full `$TMPDIR`, or when its exit status is lost
+  because the program ignores `SIGCHLD`: only a copy confirmed whole is sent.
+- When a tee is still passing earlier output after that wait, what the process prints next goes
+  through a second relay (`sh` running `cat`) that starts only once that tee has exited, so it
+  cannot arrive ahead of the earlier output. Without `sh` on `PATH` it is written directly.
+- tee runs with `SIGXFSZ` blocked. Under a file size limit (`ulimit -f`) that the copy reaches,
+  its append fails instead of the signal ending it, so it keeps passing output through, and
+  the copy is `copy_incomplete`.
+- The helpers' own messages go to `/dev/null`, so a tee that cannot append prints nothing into
+  the user's stderr. The failure shows as `copy_incomplete`.
+- When stdout and stderr are two separate opens of the same file, as in `>log 2>log`, no copy
+  is kept and the status is `no_debug_file`. Their writes overwrite each other through two
+  offsets, and a copy could not leave that file as the program would. `>log 2>&1` is one open
+  and is copied normally.
+- tee is a separate process started with `posix_spawnp`, so a crash of the test still delivers
+  its last lines, and MPI libraries that warn on `fork()` stay quiet.
+- The copy stops when the process handles its log, at `process_end` or `finalize`, and its file
+  is removed then, also when it is not sent. A process that crashes leaves its file behind.
+- Each process copies only its own output, so the copy is per process like `NCCL_DEBUG_FILE`,
+  with the same size limit, upload and `log_status` row. It holds whatever the process printed,
+  including the test's result table.
+- Without tee on `PATH` there is no copy and the status is `no_debug_file`, as before.
+  `NCCL_TESTS_REPORT_CAPTURE_OUTPUT=0` turns the copy off.
 
 Logs travel only to the artifact endpoint. The results endpoint never carries log content.
+
+A log holds whatever the process printed, so each process replaces credentials in its log
+before it sends it, in one pass over the text. What is replaced:
+
+- a private key block, from `-----BEGIN ... PRIVATE KEY-----` through its END line, which
+  becomes `<redacted private key>`
+- the rest of the line after `Authorization:`, and the token after `Bearer `
+- a token that starts like one from a known service, such as `ghp_`, `github_pat_`, `glpat-`,
+  `xoxb-`, `sk-`, `AIza`, `ya29.`, an AWS key id (`AKIA` or `ASIA` and 16 characters) or a
+  JWT (`eyJ...`), when enough token characters follow to rule out an ordinary word
+- the password in a URL, as in `https://user:<redacted>@host`
+- the value of `NAME=value` when the name is one the environment filter drops (see
+  [Recorded environment variables](#recorded-environment-variables)), as in an environment
+  dump or a `--password=...` flag. A quoted value ends at its closing quote, also on a later
+  line, and `\"` inside it does not end it; a quote that is never closed ends at the line end.
+  A line that starts with the name, alone or after `export `, as `env` prints it, is replaced
+  to the line end, spaces included. A value that is a PEM block is replaced through its END line, also over
+  several lines, and a value that starts with `Bearer ` or `Basic ` includes the token after it
+
+Each one becomes `<redacted>`, and everything else is sent byte for byte. The number replaced is
+in the `redactions` context of the log's `log_status` row. It catches the usual shapes
+of credentials and is not a guarantee.
 
 - Each process PUTs its log to `/v1/runs/{run_id}/artifacts/nccl-debug-<host>-<pid>.log` under
   the run id of the results. The endpoint is `NCCL_TESTS_REPORT_ARTIFACT_URL` or else the first
@@ -144,8 +205,10 @@ Logs travel only to the artifact endpoint. The results endpoint never carries lo
   `NCCL_TESTS_REPORT_LOG_MAX_MIB` is not sent.
 - Each process hands rank 0 one line with the outcome, through the fork's end-of-run gather, and
   rank 0 records one `log_status` config row per process with `source=logs`. The value is
-  `delivered`, `failed`, `no_results_endpoint`, `no_artifact_endpoint`, `no_run_id`, `no_debug_file`, `missing`,
-  `unreadable` or `over_limit`, and context has `log_node`, `pid`, `file` and `bytes`. The
+  `delivered`, `failed`, `no_results_endpoint`, `no_artifact_endpoint`, `no_run_id`, `no_debug_file` (no
+  `NCCL_DEBUG_FILE` and no output copy), `copy_incomplete` (the output copy was still being
+  passed to a slow consumer after 2 s, or tee failed or its exit status was lost, so it was not sent), `missing`,
+  `unreadable` or `over_limit`, and context has `log_node`, `pid`, `file`, `bytes` and, for a log that was read, `redactions`. The
   results therefore say what happened to every node's log, also when none was sent.
 - Uploads happen at the end of the run, before `MPI_Finalize`, so they never count toward the
   reported duration. Each one is bounded by `NCCL_TESTS_REPORT_LOG_MAX_TIME`, so a slow or
@@ -180,15 +243,16 @@ through, and the reporter leaves those out. The second pass also keeps the repor
 a fork pin that hands it the environment unfiltered. Its tables mirror the fork's, so a change
 to one belongs in both.
 
-Three rules keep credentials out. A name that contains KEY, TOKEN, SECRET, PASS, PWD, CRED,
-AUTH, PRIVATE, SIGNING, SIGNATURE, HMAC, SALT, JWT, BEARER, COOKIE, SESSION, LICENSE, LICENCE,
-DSN, URL, DATABASE, REDIS, MONGODB, CONNECTION_STRING, USERNAME, USER or EMAIL is dropped,
-except that a name containing PKEY stays, because InfiniBand partition keys are settings. A
-value that starts like a credential from a known service, the fork's list such as `Bearer `,
-`ghp_`, `xox`, `hf_` or `-----BEGIN`, plus `Basic `, is sent as `<redacted>`, so the variable is
-known to exist without its content. The reporter's own `NCCL_TESTS_REPORT_*` settings are never
-sent as config rows. Names are compared without regard to case. Other values, including file
-paths, addresses and interface names, are sent as they are.
+Three rules keep credentials out. The log scrubber uses the same name rule and its own, narrower
+list of token prefixes, described under [Log upload](#log-upload). A name that contains KEY,
+TOKEN, SECRET, PASS, PWD, CRED, AUTH, PRIVATE, SIGNING, SIGNATURE, HMAC, SALT, JWT, BEARER,
+COOKIE, SESSION, LICENSE, LICENCE, DSN, URL, DATABASE, REDIS, MONGODB, CONNECTION_STRING,
+USERNAME, USER or EMAIL is dropped, except that a name containing PKEY stays, because InfiniBand
+partition keys are settings. A value that starts like a credential from a known service, the
+fork's list such as `Bearer `, `ghp_`, `xox`, `hf_` or `-----BEGIN`, plus `Basic `, is sent as
+`<redacted>`, so the variable is known to exist without its content. The reporter's own
+`NCCL_TESTS_REPORT_*` settings are never sent as config rows. Names are compared without regard to
+case. Other values, including file paths, addresses and interface names, are sent as they are.
 
 The `nccl_version` context is the version of the NCCL library loaded in the process, never the
 `NCCL_VERSION` variable, which a base image may set for an NCCL that the image no longer ships.
