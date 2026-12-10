@@ -78,7 +78,7 @@ RUN apt-get -qq update && \
 
 FROM builder-base AS libnccl2
 # NCCL
-ARG TARGET_NCCL_VERSION='2.32.6-1'
+ARG TARGET_NCCL_VERSION='2.32.7-1'
 ARG CUDA_ARCH_LIST='80 89 90 100 120'
 # Converts CUDA_ARCH_LIST to '-gencode=arch=compute_XX,code=sm_XX -gencode=...' format with PTX for the last listed arch
 RUN case "${CUDA_VERSION}" in 12.[0-7].*) \
@@ -93,6 +93,11 @@ RUN case "${CUDA_VERSION}" in 12.[0-7].*) \
     cd /tmp/build && \
     wget -qO- "https://github.com/NVIDIA/nccl/archive/refs/tags/v${TARGET_NCCL_VERSION}.tar.gz" \
     | tar --strip-components=1 -xzf - && \
+    sed -i -E \
+      's@^\t(\$\(NVCC\) .* -dlink )@\tNVCC_APPEND_FLAGS="$$(printf "%s" "$$NVCC_APPEND_FLAGS" | sed -E "s/(^|[[:space:]])(--threads|-t)(=|[[:space:]]*)[0-9]+//g") --threads=1" \1@' \
+      src/device/Makefile src/diagnostics/device/Makefile && \
+    grep -q -- '--threads=1' src/device/Makefile && \
+    grep -q -- '--threads=1' src/diagnostics/device/Makefile && \
     NVCC_APPEND_FLAGS="--threads=${BUILD_THREADS}" \
       make -j20 pkg.debian.build NVCC_GENCODE="${NVCC_GENCODE}" && \
     cd build/pkg/deb && \
