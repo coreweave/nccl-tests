@@ -17,8 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "config.h"
@@ -54,9 +54,11 @@ struct SizeRec {
 // Result lines kept per run. A run with -N 0 cycles forever and calls the size hooks on every
 // cycle, so past this many lines the run stops recording and finalize sends nothing.
 static const size_t kMaxSizeRecords = 4096;
+// One GPU as gathered to rank 0. id is the device UUID, else the serial, else the PCI bus id.
+// The serial alone is not enough, because some boards report one serial for the GPUs of a module.
 struct Device {
-  int rank = 0, group = 0, pid = 0, device = 0, gpu_numa = -1;
-  std::string hostname, pci, name, serial, uuid, vbios, cpu_affinity, cpu_numa, local_info;
+  std::string hostname, id, local_info;
+  Context facts;  // the context of its facts row, built when the device is reported
 };
 
 // The local info text is name=value pairs joined by '&', with '%', '&', '=' and control and
@@ -78,8 +80,8 @@ std::string pct_decode(const std::string &s) {
   }
   return out;
 }
-std::vector<std::pair<std::string, std::string>> decode_local_info(const std::string &s) {
-  std::vector<std::pair<std::string, std::string>> out;
+Pairs decode_local_info(const std::string &s) {
+  Pairs out;
   size_t start = 0;
   while (start < s.size()) {
     size_t amp = s.find('&', start);
@@ -92,12 +94,9 @@ std::vector<std::pair<std::string, std::string>> decode_local_info(const std::st
   return out;
 }
 struct RunConfig {
-  bool present = false;
   std::string program, tests_version;
-  int headers = 0, library = 0, cudart = 0, nthreads = 0, ngpus = 0;
-  unsigned long long min_bytes = 0, max_bytes = 0, step_bytes = 0;
-  unsigned long long step_factor = 0;
-  int warmup = 0, iters = 0, agg_iters = 0, datacheck = 0, graph = 0, blocking = 0, parallel_init = 0;
+  int headers = 0, library = 0, cudart = 0;
+  std::vector<std::pair<const char *, double>> settings;  // the test's settings, as config rows
 };
 
 // How many result lines one -N cycle prints, by replaying the fork's size loop:
@@ -134,8 +133,6 @@ struct LogOutcome {
   size_t bytes = 0;      // size of the file on disk
 };
 
-typedef std::vector<std::pair<std::string, std::string>> Pairs;
-
 // Adds the keys of `from` that `into` lacks.
 void merge_pairs(Pairs &into, const Pairs &from) {
   for (const auto &kv : from) {
@@ -144,9 +141,6 @@ void merge_pairs(Pairs &into, const Pairs &from) {
     if (!have) into.push_back(kv);
   }
 }
-
-// The host name up to the first dot. The fork reports device host names that way.
-std::string short_host(const std::string &h) { return h.substr(0, h.find('.')); }
 
 // Marks the line a process adds to its process_end payload with its library versions.
 const char kLibsLine[] = "L ";
@@ -169,8 +163,7 @@ struct State {
   std::string run_id;          // minted at init, replaced by the id rank 0 shares
   bool run_id_shared = false;  // rank 0's id arrived through nccl_tests_ext_run_id_shared
   bool process_end_called = false;     // the fork gathers log outcomes through process_end
-  bool ended = false;                  // t_end holds the end of the run
-  timespec t_end{};
+  timespec t_end{};                    // the end of the run, set at process_end
   std::string end_payload;             // what this process hands to rank 0
   std::vector<LogOutcome> logs;        // on the writer, one outcome per process
   // Library versions this process has seen loaded, merged over every snapshot: at local_info,
@@ -199,20 +192,9 @@ void dbg(const char *fmt, ...) {
 
 std::string str(const char *s) { return s ? std::string(s) : std::string(); }
 
-std::string basename_of(const std::string &p) {
-  size_t i = p.find_last_of('/');
-  return i == std::string::npos ? p : p.substr(i + 1);
-}
-
 std::string replace_all(std::string s, const std::string &from, const std::string &to) {
   for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
   return s;
-}
-
-void add_row(std::vector<Row> &rows, const char *kind, const std::string &name, const Value &v,
-             const Context &base, const Context &extra) {
-  Row r;
-  if (make_row(r, kind, kRowVersion, name, v, base, extra)) rows.push_back(std::move(r));
 }
 
 std::vector<Row> build_rows(const State &s, int result_code, const timespec &t1) {
@@ -238,6 +220,14 @@ std::vector<Row> build_rows(const State &s, int result_code, const timespec &t1)
   ctx_put(common, "ended_at", iso_utc_ms(t1));
   for (const auto &t : s.cfg.tags) ctx_put(common, "tag_" + t.first, t.second);
 
+  auto metric = [&](const std::string &name, double value, const char *agg, const char *unit,
+                    Context c = {}, const char *verdict = "") {
+    ctx_put(c, "agg", std::string(agg));
+    ctx_put(c, "unit", std::string(unit));
+    ctx_put(c, "verdict", std::string(verdict));
+    add_row(rows, kKindMetric, name, Value::number(value), common, c);
+  };
+
   // Per message size, both halves of the result line. The out-of-place half keeps the original
   // names, bandwidth for bus bandwidth and latency for time, and the in-place half and algorithm
   // bandwidth get their own names. Under -C 1 the time is CPU time and is sent as cpu_time.
@@ -252,51 +242,30 @@ std::vector<Row> build_rows(const State &s, int result_code, const timespec &t1)
     if (s.cycles > 1) ctx_put(shape, "cycle", (double)z.cycle);
     auto half = [&](const Half &h, const std::string &suffix) {
       if (!h.present) return;
-      Context bw = shape; ctx_put(bw, "agg", std::string("sample")); ctx_put(bw, "unit", std::string("GB/s"));
-      add_row(rows, kKindMetric, "bandwidth" + suffix, Value::number(h.bus_bw), common, bw);
-      add_row(rows, kKindMetric, "alg_bandwidth" + suffix, Value::number(h.alg_bw), common, bw);
-      Context tm = shape; ctx_put(tm, "agg", std::string("mean")); ctx_put(tm, "unit", std::string("us"));
-      add_row(rows, kKindMetric, (z.cpu_time ? "cpu_time" : "latency") + suffix, Value::number(h.time_usec), common, tm);
+      metric("bandwidth" + suffix, h.bus_bw, "sample", "GB/s", shape);
+      metric("alg_bandwidth" + suffix, h.alg_bw, "sample", "GB/s", shape);
+      metric((z.cpu_time ? "cpu_time" : "latency") + suffix, h.time_usec, "mean", "us", shape);
     };
     half(z.oop, "");
     half(z.inp, "_in_place");
     if (z.oop.has_wrong || z.inp.has_wrong) {
       long long wrong = (z.oop.has_wrong ? z.oop.wrong : 0) + (z.inp.has_wrong ? z.inp.wrong : 0);
-      Context w = shape; ctx_put(w, "agg", std::string("sample")); ctx_put(w, "unit", std::string("count"));
-      add_row(rows, kKindMetric, "wrong_elements", Value::number((double)wrong), common, w);
+      metric("wrong_elements", (double)wrong, "sample", "count", shape);
     }
   }
 
   // Whole-run rows. run() returns a non-zero code on out-of-bounds values or a missed
   // minimum bandwidth, so result_code == 0 and no NCCL error text means PASS.
   const char *verdict = (result_code == 0 && s.errors.empty()) ? "PASS" : "FAIL";
+  if (s.footer.present) metric("bandwidth", s.footer.avg_bw, "mean", "GB/s", {}, verdict);
+  metric("returncode", result_code, "sample", "count", {}, verdict);
   if (s.footer.present) {
-    Context c; ctx_put(c, "agg", std::string("mean")); ctx_put(c, "unit", std::string("GB/s")); ctx_put(c, "verdict", std::string(verdict));
-    add_row(rows, kKindMetric, "bandwidth", Value::number(s.footer.avg_bw), common, c);
+    metric("out_of_bounds", s.footer.out_of_bounds, "sample", "count");
+    if (s.footer.check >= 0) metric("min_bandwidth_check", s.footer.check, "sample", "GB/s");
   }
-  {
-    Context c; ctx_put(c, "agg", std::string("sample")); ctx_put(c, "unit", std::string("count")); ctx_put(c, "verdict", std::string(verdict));
-    add_row(rows, kKindMetric, "returncode", Value::number((double)result_code), common, c);
-  }
-  if (s.footer.present) {
-    Context c; ctx_put(c, "agg", std::string("sample")); ctx_put(c, "unit", std::string("count"));
-    add_row(rows, kKindMetric, "out_of_bounds", Value::number((double)s.footer.out_of_bounds), common, c);
-    if (s.footer.check >= 0) {
-      Context m; ctx_put(m, "agg", std::string("sample")); ctx_put(m, "unit", std::string("GB/s"));
-      add_row(rows, kKindMetric, "min_bandwidth_check", Value::number(s.footer.check), common, m);
-    }
-  }
-  if (s.cycles > 1) {
-    Context c; ctx_put(c, "agg", std::string("sample")); ctx_put(c, "unit", std::string("count"));
-    add_row(rows, kKindMetric, "cycles", Value::number((double)s.cycles), common, c);
-  }
-  {
-    double d = seconds_between(s.t0, t1);
-    if (d >= 0) {
-      Context c; ctx_put(c, "agg", std::string("sample")); ctx_put(c, "unit", std::string("seconds"));
-      add_row(rows, kKindMetric, "duration", Value::number(std::round(d * 1000.0) / 1000.0), common, c);
-    }
-  }
+  if (s.cycles > 1) metric("cycles", s.cycles, "sample", "count");
+  double d = seconds_between(s.t0, t1);
+  if (d >= 0) metric("duration", std::round(d * 1000.0) / 1000.0, "sample", "seconds");
 
   // Config rows cover the set variables under the recorded prefixes, the test's own settings,
   // the command line, errors, and the versions of the system and of the libraries loaded in
@@ -305,27 +274,10 @@ std::vector<Row> build_rows(const State &s, int result_code, const timespec &t1)
   for (const auto &kv : common) if (kv.first != "topology") cfg_base.push_back(kv);
   auto src = [](const char *what) { Context c; ctx_put(c, "source", std::string(what)); return c; };
   for (const auto &kv : s.cfg.recorded_env) add_row(rows, kKindConfig, kv.first, Value::text(kv.second), cfg_base, src("environment"));
-  if (rc.present) {
-    Context tc = src("test_config");
-    add_row(rows, kKindConfig, "nthreads", Value::number(rc.nthreads), cfg_base, tc);
-    add_row(rows, kKindConfig, "ngpus", Value::number(rc.ngpus), cfg_base, tc);
-    add_row(rows, kKindConfig, "minimum_bytes", Value::number((double)rc.min_bytes), cfg_base, tc);
-    add_row(rows, kKindConfig, "maximum_bytes", Value::number((double)rc.max_bytes), cfg_base, tc);
-    if (rc.step_factor > 1) add_row(rows, kKindConfig, "step_factor", Value::number((double)rc.step_factor), cfg_base, tc);
-    else add_row(rows, kKindConfig, "step_bytes", Value::number((double)rc.step_bytes), cfg_base, tc);
-    add_row(rows, kKindConfig, "warmup_iters", Value::number(rc.warmup), cfg_base, tc);
-    add_row(rows, kKindConfig, "iterations", Value::number(rc.iters), cfg_base, tc);
-    add_row(rows, kKindConfig, "aggregated_iterations", Value::number(rc.agg_iters), cfg_base, tc);
-    add_row(rows, kKindConfig, "validation", Value::number(rc.datacheck), cfg_base, tc);
-    add_row(rows, kKindConfig, "graph", Value::number(rc.graph), cfg_base, tc);
-    add_row(rows, kKindConfig, "blocking_collectives", Value::number(rc.blocking), cfg_base, tc);
-    add_row(rows, kKindConfig, "parallel_init", Value::number(rc.parallel_init ? 1 : 0), cfg_base, tc);
-  }
-  {
-    std::string cmd;
-    for (size_t i = 0; i < s.argv.size(); ++i) { if (i) cmd.push_back(' '); cmd += s.argv[i]; }
-    add_row(rows, kKindConfig, "argv", Value::text(cmd), cfg_base, src("command_line"));
-  }
+  for (const auto &kv : rc.settings) add_row(rows, kKindConfig, kv.first, Value::number(kv.second), cfg_base, src("test_config"));
+  std::string cmd;
+  for (size_t i = 0; i < s.argv.size(); ++i) { if (i) cmd.push_back(' '); cmd += s.argv[i]; }
+  add_row(rows, kKindConfig, "argv", Value::text(cmd), cfg_base, src("command_line"));
   for (size_t i = 0; i < s.errors.size() && i < 8; ++i)
     add_row(rows, kKindConfig, "error_message", Value::text(clip_utf8(s.errors[i], 4000)), cfg_base, src("errors"));
   for (const auto &kv : s.libs)
@@ -339,65 +291,36 @@ std::vector<Row> build_rows(const State &s, int result_code, const timespec &t1)
     add_row(rows, kKindConfig, "log_status", Value::text(l.status), cfg_base, c);
   }
 
-  // One facts row per GPU. The value is the device UUID, else
-  // the serial, else the PCI bus id. The serial alone is not enough, because some boards report
-  // one serial for the GPUs of a module.
+  // One facts row per GPU, under its own node when the device reported one.
   Context facts_base;
   for (const char *k : {"node", "nccl_version", "nccl_library_version", "cuda_version"})
     for (const auto &kv : common) if (kv.first == k) facts_base.push_back(kv);
-  for (const Device &d : s.devices) {
-    bool serial_known = !d.serial.empty() && d.serial != "unknown";
-    bool uuid_known = !d.uuid.empty() && d.uuid != "unknown";
-    std::string id = uuid_known ? d.uuid : (serial_known ? d.serial : d.pci);
-    Context c;
-    ctx_put(c, "node", d.hostname.empty() ? s.node : d.hostname);
-    ctx_put(c, "gpu", (double)d.device);
-    if (uuid_known) ctx_put(c, "uuid", d.uuid);
-    if (serial_known) ctx_put(c, "serial", d.serial);
-    ctx_put(c, "pci_bus_id", d.pci);
-    ctx_put(c, "device_name", trim(d.name));
-    ctx_put(c, "rank", (double)d.rank);
-    ctx_put(c, "group", (double)d.group);
-    if (!d.vbios.empty() && d.vbios != "unknown") ctx_put(c, "vbios", d.vbios);
-    if (d.gpu_numa >= 0) ctx_put(c, "gpu_numa_node", (double)d.gpu_numa);
-    if (!d.cpu_affinity.empty() && d.cpu_affinity != "unknown") ctx_put(c, "cpu_affinity", d.cpu_affinity);
-    if (!d.cpu_numa.empty() && d.cpu_numa != "unknown") ctx_put(c, "cpu_numa_nodes", d.cpu_numa);
-    // facts_base already has node. The per-device node must win, so put it in base position.
+  auto base_for = [&](const std::string &host) {
     Context base = facts_base;
-    for (auto &kv : base) if (kv.first == "node" && !d.hostname.empty()) kv.second = Value::text(d.hostname);
-    Context extra;
-    for (const auto &kv : c) if (kv.first != "node") extra.push_back(kv);
-    add_row(rows, kKindFacts, "gpu", Value::text(id), base, extra);
-  }
-  // One row per library version per node. Each node merges what its processes reported at
-  // process_end, after NCCL ran, with the local info they contributed before NCCL initialized.
-  std::vector<std::string> nodes_done;
+    for (auto &kv : base) if (kv.first == "node" && !host.empty()) kv.second = Value::text(host);
+    return base;
+  };
+  for (const Device &d : s.devices) add_row(rows, kKindFacts, "gpu", Value::text(d.id), base_for(d.hostname), d.facts);
+
+  // One row per library version per node, in first-device order. Each node merges what its
+  // processes reported at process_end, after NCCL ran, with the local info they contributed
+  // before NCCL initialized. The first value seen for a library wins.
+  std::unordered_map<std::string, Pairs> process_libs;
+  for (const auto &nl : s.node_libs) merge_pairs(process_libs[short_host(nl.first)], nl.second);
+  std::vector<std::pair<std::string, Pairs>> nodes;
   for (const Device &d : s.devices) {
     std::string host = d.hostname.empty() ? s.node : d.hostname;
-    bool done = false;
-    for (const auto &n : nodes_done) if (n == host) done = true;
-    if (done) continue;
-    Pairs libs;
-    for (const auto &nl : s.node_libs)
-      if (short_host(nl.first) == short_host(host)) merge_pairs(libs, nl.second);
-    for (const Device &e : s.devices) {
-      std::string eh = e.hostname.empty() ? s.node : e.hostname;
-      if (eh == host && !e.local_info.empty()) merge_pairs(libs, decode_local_info(e.local_info));
-    }
-    if (libs.empty()) continue;
-    nodes_done.push_back(host);
-    Context base = facts_base;
-    for (auto &kv : base) if (kv.first == "node") kv.second = Value::text(host);
-    Context lib; ctx_put(lib, "source", std::string("library"));
-    for (const auto &kv : libs)
-      add_row(rows, kKindFacts, kv.first, Value::text(kv.second), base, lib);
+    auto n = std::find_if(nodes.begin(), nodes.end(), [&](const auto &e) { return e.first == host; });
+    if (n == nodes.end()) n = nodes.emplace(n, host, process_libs[short_host(host)]);
+    merge_pairs(n->second, decode_local_info(d.local_info));
+  }
+  for (const auto &node : nodes) {
+    Context base = base_for(node.first);
+    for (const auto &kv : node.second) add_row(rows, kKindFacts, kv.first, Value::text(kv.second), base, src("library"));
   }
   return rows;
 }
 
-// Decides what happens to this process's NCCL debug log. The artifact endpoint takes it when one
-// is reachable under the shared run id. Otherwise the log stays on the node and only its status
-// reaches the results. Only a file the user asked NCCL to write is read.
 void snapshot_libs(State &s) {
   try {
     merge_pairs(s.libs, collect_library_versions());
@@ -417,6 +340,9 @@ std::string encode_pairs(const Pairs &pairs, size_t max_len) {
   return text;
 }
 
+// Decides what happens to this process's NCCL debug log. The artifact endpoint takes it when one
+// is reachable under the shared run id. Otherwise the log stays on the node and only its status
+// reaches the results. Only a file the user asked NCCL to write is read.
 LogOutcome handle_own_log(State &s) {
   LogOutcome o;
   o.host = artifact_name_part(s.node.substr(0, s.node.find('.')));
@@ -487,12 +413,7 @@ void nccl_tests_ext_init(int argc, char **argv, char **envp) {
   if (s.initialized) return;
   s.initialized = true;
   s.cfg = load_config(envp);
-  if (!s.cfg.active) {
-    // load_config returned before it read the debug switch, so read it here for the one line.
-    const char *d = getenv("NCCL_TESTS_REPORT_DEBUG");
-    if (d && strcmp(d, "1") == 0) fprintf(stderr, "[nccl-tests-ext] inactive, %s\n", s.cfg.reason.c_str());
-    return;
-  }
+  if (!s.cfg.active) { dbg("inactive, %s", s.cfg.reason.c_str()); return; }
   s.t0 = now_realtime();
   s.node = hostname();
   s.run_id = s.cfg.run_id_override.empty() ? uuid_v7() : s.cfg.run_id_override;
@@ -533,7 +454,6 @@ void nccl_tests_ext_process_end(int nprocs, const char **data, size_t *len) {
   s.process_end_called = true;
   // The run ends here, so log handling and the gather do not count toward its duration.
   s.t_end = now_realtime();
-  s.ended = true;
   // Libraries NCCL loaded while it ran, such as the network plugin, are visible now on every
   // process, not only the writer. A plugin NCCL already unloaded is not.
   snapshot_libs(s);
@@ -593,14 +513,16 @@ void nccl_tests_ext_run_config(const char *program_name, const char *nccl_tests_
   State &s = S();
   if (!s.cfg.active) return;
   RunConfig &r = s.rc;
-  r.present = true;
   r.program = basename_of(str(program_name));
   r.tests_version = str(nccl_tests_version);
   r.headers = nccl_headers_code; r.library = nccl_library_code; r.cudart = cuda_runtime_version;
-  r.nthreads = nthreads; r.ngpus = ngpus;
-  r.min_bytes = min_bytes; r.max_bytes = max_bytes; r.step_bytes = step_bytes; r.step_factor = step_factor;
-  r.warmup = warmup_iters; r.iters = iters; r.agg_iters = agg_iters; r.datacheck = datacheck;
-  r.graph = cuda_graph_launches; r.blocking = blocking_coll; r.parallel_init = parallel_init;
+  bool factor = step_factor > 1;
+  r.settings = {{"nthreads", nthreads}, {"ngpus", ngpus},
+                {"minimum_bytes", (double)min_bytes}, {"maximum_bytes", (double)max_bytes},
+                {factor ? "step_factor" : "step_bytes", (double)(factor ? step_factor : step_bytes)},
+                {"warmup_iters", warmup_iters}, {"iterations", iters}, {"aggregated_iterations", agg_iters},
+                {"validation", datacheck}, {"graph", cuda_graph_launches},
+                {"blocking_collectives", blocking_coll}, {"parallel_init", parallel_init ? 1 : 0}};
   s.cycle_lines = sizes_per_cycle(min_bytes, max_bytes, step_bytes, step_factor);
 }
 
@@ -626,13 +548,23 @@ void nccl_tests_ext_device(int rank, int group, int pid, const char *hostname, i
                            const char *local_info) {
   State &s = S();
   if (!s.cfg.active) return;
+  // A field the fork could not read arrives as "unknown" and is left out, as an empty one is.
+  auto known = [](const char *v) { std::string t = trim(str(v)); return t == "unknown" ? std::string() : t; };
   Device d;
-  d.rank = rank; d.group = group; d.pid = pid; d.device = device;
-  d.hostname = str(hostname); d.pci = str(pci_bus_id); d.name = str(device_name); d.serial = trim(str(serial));
-  d.uuid = trim(str(uuid));
-  d.vbios = trim(str(vbios)); d.gpu_numa = gpu_numa_node;
-  d.cpu_affinity = trim(str(cpu_affinity)); d.cpu_numa = trim(str(cpu_numa_nodes));
-  d.local_info = str(local_info);
+  d.hostname = str(hostname); d.local_info = str(local_info);
+  std::string id = known(uuid), sn = known(serial), pci = str(pci_bus_id);
+  d.id = !id.empty() ? id : !sn.empty() ? sn : pci;
+  ctx_put(d.facts, "gpu", (double)device);
+  ctx_put(d.facts, "uuid", id);
+  ctx_put(d.facts, "serial", sn);
+  ctx_put(d.facts, "pci_bus_id", pci);
+  ctx_put(d.facts, "device_name", trim(str(device_name)));
+  ctx_put(d.facts, "rank", (double)rank);
+  ctx_put(d.facts, "group", (double)group);
+  ctx_put(d.facts, "vbios", known(vbios));
+  if (gpu_numa_node >= 0) ctx_put(d.facts, "gpu_numa_node", (double)gpu_numa_node);
+  ctx_put(d.facts, "cpu_affinity", known(cpu_affinity));
+  ctx_put(d.facts, "cpu_numa_nodes", known(cpu_numa_nodes));
   s.devices.push_back(std::move(d));
 }
 
@@ -655,24 +587,16 @@ void nccl_tests_ext_size_begin(size_t nbytes, size_t nelem, const char *type_nam
   // cycle_lines result lines, counted from run_config. The fork can lower max_bytes to fit GPU
   // memory after run_config, so a size that shrinks also starts a cycle, and the shorter
   // length is kept. Without run_config, a size that does not grow starts a cycle.
-  bool same_sweep = false;
-  if (!s.sizes.empty()) {
-    const SizeRec &prev = s.sizes.back();
-    if (prev.type == z.type && prev.op == z.op && prev.root == z.root) {
-      same_sweep = true;
-      bool restart;
-      if (s.cycle_lines > 0) {
-        bool shrank = nbytes < prev.nbytes;
-        if (shrank && s.cycle_pos < s.cycle_lines) s.cycle_lines = s.cycle_pos;
-        restart = shrank || s.cycle_pos >= s.cycle_lines;
-      } else {
-        restart = nbytes <= prev.nbytes;
-      }
-      z.cycle = restart ? prev.cycle + 1 : prev.cycle;
-      s.cycle_pos = restart ? 1 : s.cycle_pos + 1;
-    }
+  const SizeRec *prev = s.sizes.empty() ? nullptr : &s.sizes.back();
+  if (prev && prev->type == z.type && prev->op == z.op && prev->root == z.root) {
+    bool shrank = nbytes < prev->nbytes;
+    if (s.cycle_lines > 0 && shrank && s.cycle_pos < s.cycle_lines) s.cycle_lines = s.cycle_pos;
+    bool restart = s.cycle_lines > 0 ? shrank || s.cycle_pos >= s.cycle_lines : nbytes <= prev->nbytes;
+    z.cycle = restart ? prev->cycle + 1 : prev->cycle;
+    s.cycle_pos = restart ? 1 : s.cycle_pos + 1;
+  } else {
+    s.cycle_pos = 1;
   }
-  if (!same_sweep) s.cycle_pos = 1;
   if (z.cycle + 1 > s.cycles) s.cycles = z.cycle + 1;
   s.sizes.push_back(std::move(z));
 }
@@ -708,7 +632,7 @@ void nccl_tests_ext_finalize(int result_code) {
   if (!s.initialized || !s.cfg.active || s.finalized) return;
   s.finalized = true;
   // The run ended at process_end when the fork calls it, else here, before any log upload.
-  timespec t1 = s.ended ? s.t_end : now_realtime();
+  timespec t1 = s.process_end_called ? s.t_end : now_realtime();
   // A fork without process_end leaves each process to handle its own log here. Only the
   // writer's outcome can then reach the results.
   if (s.cfg.logs && !s.process_end_called) {
@@ -731,13 +655,11 @@ void nccl_tests_ext_finalize(int result_code) {
     std::vector<Row> rows = build_rows(s, result_code, t1);
     if (rows.empty()) { dbg("no rows; nothing sent"); return; }
     std::string url = replace_all(s.cfg.url, "{run_id}", s.run_id);
-    std::string body = rows_to_json(rows);
-    HttpOptions o;
-    o.connect_timeout_s = s.cfg.connect_timeout_s; o.max_time_s = s.cfg.max_time_s;
-    o.auth_header = s.cfg.auth_header;
+    std::string body = rows_to_json(rows, kRowVersion);
+    HttpOptions o{s.cfg.connect_timeout_s, s.cfg.max_time_s, s.cfg.auth_header};
     std::string err;
     dbg("PUT %s (%zu rows, %zu bytes)", url.c_str(), rows.size(), body.size());
-    if (http_put_json(url, body, o, &err)) dbg("delivered");
+    if (http_put(url, body, "application/json", o, &err)) dbg("delivered");
     else dbg("delivery failed (ignored): %s", err.c_str());
   } catch (...) {
     dbg("report failed (exception); ignored");

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 
 #include "util.h"
 
@@ -21,71 +20,56 @@ Value Value::text(const std::string &s) {
   return v;
 }
 
-void ctx_put(Context &c, const std::string &key, const std::string &s) {
-  Value v = Value::text(s);
-  if (!v.empty()) c.emplace_back(key, v);
+static void put(Context &c, const std::string &key, Value v) {
+  if (!v.empty()) c.emplace_back(key, std::move(v));
 }
-void ctx_put(Context &c, const std::string &key, double d) {
-  Value v = Value::number(d);
-  if (!v.empty()) c.emplace_back(key, v);
-}
-void ctx_put(Context &c, const std::string &key, long long i) { ctx_put(c, key, (double)i); }
-
-static bool is_reserved(const std::string &k) {
-  static const char *kReserved[] = {"name", "value", "value_string", "kind", "version",
-                                    "run_id", "region", "zone", "cluster", "cluster_org"};
-  for (const char *r : kReserved) if (k == r) return true;
-  return false;
-}
+void ctx_put(Context &c, const std::string &key, const std::string &s) { put(c, key, Value::text(s)); }
+void ctx_put(Context &c, const std::string &key, double d) { put(c, key, Value::number(d)); }
 
 static std::string sanitize_key(const std::string &in) {
   std::string k;
-  k.reserve(in.size());
+  k.reserve(std::min(in.size(), kMaxKeyLen));
   for (unsigned char ch : in) {
+    if (k.size() == kMaxKeyLen) break;
     if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch - 'A' + 'a');
     if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') k.push_back((char)ch);
     else k.push_back('_');
   }
-  if (k.size() > kMaxKeyLen) k.resize(kMaxKeyLen);
   return k;
 }
 
+// A key must start with a letter and must not be a name the API reserves.
 static bool key_ok(const std::string &k) {
+  static const char *kReserved[] = {"name", "value", "value_string", "kind", "version",
+                                    "run_id", "region", "zone", "cluster", "cluster_org"};
   if (k.empty() || !(k[0] >= 'a' && k[0] <= 'z')) return false;
-  return !is_reserved(k);
+  for (const char *r : kReserved) if (k == r) return false;
+  return true;
 }
 
-Context clean_context(const Context &in) {
+static Context clean_context(const Context &base, const Context &extra) {
   // Non-tag entries first, so tag_* are the ones dropped when the row is too wide.
-  Context ordered;
-  ordered.reserve(in.size());
-  for (const auto &kv : in) if (kv.first.compare(0, 4, "tag_") != 0) ordered.push_back(kv);
-  for (const auto &kv : in) if (kv.first.compare(0, 4, "tag_") == 0) ordered.push_back(kv);
-
   Context out;
-  for (const auto &kv : ordered) {
-    if (out.size() >= kMaxContextEntries) break;
-    std::string k = sanitize_key(kv.first);
-    if (!key_ok(k) || kv.second.empty()) continue;
-    bool dup = false;
-    for (const auto &o : out) if (o.first == k) { dup = true; break; }
-    if (dup) continue;
-    out.emplace_back(k, kv.second);
+  out.reserve(std::min(base.size() + extra.size(), kMaxContextEntries));
+  for (bool tags : {false, true}) {
+    for (const Context *input : {&base, &extra}) {
+      for (const auto &kv : *input) {
+        if (out.size() >= kMaxContextEntries) return out;
+        if ((kv.first.compare(0, 4, "tag_") == 0) != tags) continue;
+        std::string k = sanitize_key(kv.first);
+        if (!key_ok(k) || kv.second.empty()) continue;
+        bool dup = false;
+        for (const auto &o : out) if (o.first == k) { dup = true; break; }
+        if (!dup) out.emplace_back(std::move(k), kv.second);
+      }
+    }
   }
   return out;
 }
 
-bool make_row(Row &out, const std::string &kind, const std::string &version,
-              const std::string &name, const Value &v, const Context &base, const Context &extra) {
-  if (name.empty() || v.empty()) return false;
-  out.name = name;
-  out.value = v;
-  out.kind = kind;
-  out.version = version;
-  Context c = base;
-  c.insert(c.end(), extra.begin(), extra.end());
-  out.context = clean_context(c);
-  return true;
+void add_row(std::vector<Row> &rows, const char *kind, const std::string &name, const Value &v,
+             const Context &base, const Context &extra) {
+  if (!name.empty() && !v.empty()) rows.push_back({name, v, kind, clean_context(base, extra)});
 }
 
 static void json_str(std::string &o, const std::string &s) {
@@ -105,35 +89,31 @@ static void json_str(std::string &o, const std::string &s) {
   o.push_back('"');
 }
 
-static void json_num(std::string &o, double d) {
+static void json_value(std::string &o, const Value &v) {
+  if (v.kind == Value::STR) { json_str(o, v.str); return; }
   char b[40];
-  if (std::floor(d) == d && std::fabs(d) < 1e15) snprintf(b, sizeof(b), "%.0f", d);
-  else snprintf(b, sizeof(b), "%.17g", d);
+  if (std::floor(v.num) == v.num && std::fabs(v.num) < 1e15) snprintf(b, sizeof(b), "%.0f", v.num);
+  else snprintf(b, sizeof(b), "%.17g", v.num);
   o += b;
 }
 
-static void json_value(std::string &o, const Value &v) {
-  if (v.kind == Value::NUM) json_num(o, v.num);
-  else json_str(o, v.str);
-}
-
-std::string rows_to_json(const std::vector<Row> &rows) {
+std::string rows_to_json(const std::vector<Row> &rows, const char *version) {
+  std::string tail = ",\"version\":";
+  json_str(tail, version);
+  tail += ",\"context\":{";
   std::string o;
   o.reserve(rows.size() * 400);
   o.push_back('[');
-  bool first = true;
   for (const Row &r : rows) {
-    if (!first) o.push_back(',');
-    first = false;
+    if (o.size() > 1) o.push_back(',');
     o += "{\"name\":"; json_str(o, r.name);
     o += ",\"value\":"; json_value(o, r.value);
     o += ",\"kind\":"; json_str(o, r.kind);
-    o += ",\"version\":"; json_str(o, r.version);
-    o += ",\"context\":{";
-    bool f2 = true;
+    o += tail;
+    bool first = true;
     for (const auto &kv : r.context) {
-      if (!f2) o.push_back(',');
-      f2 = false;
+      if (!first) o.push_back(',');
+      first = false;
       json_str(o, kv.first); o.push_back(':'); json_value(o, kv.second);
     }
     o += "}}";

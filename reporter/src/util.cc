@@ -1,5 +1,6 @@
 #include "util.h"
 
+#include <stdlib.h>
 #include <sys/random.h>
 #include <unistd.h>
 
@@ -70,6 +71,17 @@ std::string hostname() {
   return buf;
 }
 
+std::string short_host(const std::string &host) { return host.substr(0, host.find('.')); }
+
+std::string basename_of(const std::string &path) { return path.substr(path.find_last_of('/') + 1); }
+
+std::string env_or(const char *name, const char *dflt) {
+  const char *v = getenv(name);
+  return v && *v ? v : dflt;
+}
+
+bool env_is(const char *name, const char *value) { return env_or(name) == value; }
+
 std::string humanize_size(unsigned long long n) {
   struct { const char *u; unsigned long long div; } units[] = {{"G", 1ULL << 30}, {"M", 1ULL << 20}, {"K", 1ULL << 10}};
   char buf[48];
@@ -87,16 +99,12 @@ std::string humanize_size(unsigned long long n) {
 
 std::string dotted_nccl_version(int code) {
   if (code < 20000) return "";
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%d.%d.%d", code / 10000, code / 100 % 100, code % 100);
-  return buf;
+  return std::to_string(code / 10000) + "." + std::to_string(code / 100 % 100) + "." + std::to_string(code % 100);
 }
 
 std::string cuda_major_minor(int cudart) {
   if (cudart < 1000) return "";
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%d.%d", cudart / 1000, (cudart % 1000) / 10);
-  return buf;
+  return std::to_string(cudart / 1000) + "." + std::to_string(cudart % 1000 / 10);
 }
 
 std::string trim(const std::string &s) {

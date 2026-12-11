@@ -23,7 +23,6 @@ struct Row {
   std::string name;
   Value value;
   std::string kind;
-  std::string version;
   Context context;
 };
 
@@ -35,18 +34,15 @@ constexpr size_t kMaxStringBytes = 32768;
 // Add to a context, dropping empty strings and non-finite numbers.
 void ctx_put(Context &c, const std::string &key, const std::string &s);
 void ctx_put(Context &c, const std::string &key, double d);
-void ctx_put(Context &c, const std::string &key, long long i);
 
-// Enforce the API rules on a context. Keys become lowercase [a-z0-9_] starting with a
-// letter, reserved names are dropped, at most 64 entries remain with tag_* dropped first,
-// and strings are clipped.
-Context clean_context(const Context &in);
+// Append a row, unless the value is an empty string or not a finite number. Its context is base
+// followed by extra with the API rules enforced. Keys become lowercase [a-z0-9_] starting with a
+// letter, reserved names and repeated keys are dropped, at most 64 entries remain with tag_*
+// dropped first, and strings are clipped.
+void add_row(std::vector<Row> &rows, const char *kind, const std::string &name, const Value &v,
+             const Context &base, const Context &extra);
 
-// Build a row, or return false when the value is an empty string or not a finite number.
-bool make_row(Row &out, const std::string &kind, const std::string &version,
-              const std::string &name, const Value &v, const Context &base, const Context &extra);
-
-// Compact JSON array of rows.
-std::string rows_to_json(const std::vector<Row> &rows);
+// Compact JSON array of rows, which all carry the same version.
+std::string rows_to_json(const std::vector<Row> &rows, const char *version);
 
 }  // namespace ext

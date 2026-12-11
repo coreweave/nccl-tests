@@ -29,52 +29,36 @@ enum : long {
   CURLOPT_NOPROXY = 10177,
   CURLINFO_RESPONSE_CODE = 0x200002,
 };
-typedef CURLcode (*global_init_t)(long);
-typedef CURL *(*easy_init_t)(void);
-typedef CURLcode (*easy_setopt_t)(CURL *, int, ...);
-typedef CURLcode (*easy_perform_t)(CURL *);
-typedef void (*easy_cleanup_t)(CURL *);
-typedef CURLcode (*easy_getinfo_t)(CURL *, int, ...);
-typedef const char *(*easy_strerror_t)(CURLcode);
-typedef slist *(*slist_append_t)(slist *, const char *);
-typedef void (*slist_free_all_t)(slist *);
 
+// The libcurl functions the reporter calls. ok is true when every one of them was found.
 struct Api {
-  void *handle = nullptr;
-  global_init_t global_init = nullptr;
-  easy_init_t easy_init = nullptr;
-  easy_setopt_t easy_setopt = nullptr;
-  easy_perform_t easy_perform = nullptr;
-  easy_cleanup_t easy_cleanup = nullptr;
-  easy_getinfo_t easy_getinfo = nullptr;
-  easy_strerror_t easy_strerror = nullptr;
-  slist_append_t slist_append = nullptr;
-  slist_free_all_t slist_free_all = nullptr;
-  bool ok() const {
-    return handle && global_init && easy_init && easy_setopt && easy_perform && easy_cleanup &&
-           easy_getinfo && easy_strerror && slist_append && slist_free_all;
-  }
+  CURLcode (*global_init)(long) = nullptr;
+  CURL *(*easy_init)(void) = nullptr;
+  CURLcode (*easy_setopt)(CURL *, int, ...) = nullptr;
+  CURLcode (*easy_perform)(CURL *) = nullptr;
+  void (*easy_cleanup)(CURL *) = nullptr;
+  CURLcode (*easy_getinfo)(CURL *, int, ...) = nullptr;
+  const char *(*easy_strerror)(CURLcode) = nullptr;
+  slist *(*slist_append)(slist *, const char *) = nullptr;
+  void (*slist_free_all)(slist *) = nullptr;
+  bool ok = false;
 };
 
 static Api load() {
   static const char *names[] = {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl-nss.so.4", "libcurl.so"};
   Api a;
+  void *handle = nullptr;
   for (const char *n : names) {
-    a.handle = dlopen(n, RTLD_NOW | RTLD_LOCAL);
-    if (a.handle) break;
+    handle = dlopen(n, RTLD_NOW | RTLD_LOCAL);
+    if (handle) break;
   }
-  if (!a.handle) return a;
-#define SYM(field, name) a.field = reinterpret_cast<decltype(a.field)>(dlsym(a.handle, name))
-  SYM(global_init, "curl_global_init");
-  SYM(easy_init, "curl_easy_init");
-  SYM(easy_setopt, "curl_easy_setopt");
-  SYM(easy_perform, "curl_easy_perform");
-  SYM(easy_cleanup, "curl_easy_cleanup");
-  SYM(easy_getinfo, "curl_easy_getinfo");
-  SYM(easy_strerror, "curl_easy_strerror");
-  SYM(slist_append, "curl_slist_append");
-  SYM(slist_free_all, "curl_slist_free_all");
+  if (!handle) return a;
+  a.ok = true;
+#define SYM(f) if (!(a.f = reinterpret_cast<decltype(a.f)>(dlsym(handle, "curl_" #f)))) a.ok = false
+  SYM(global_init); SYM(easy_init); SYM(easy_setopt); SYM(easy_perform); SYM(easy_cleanup);
+  SYM(easy_getinfo); SYM(easy_strerror); SYM(slist_append); SYM(slist_free_all);
 #undef SYM
+  if (a.ok) a.global_init(CURL_GLOBAL_DEFAULT);
   return a;
 }
 
@@ -84,11 +68,8 @@ static size_t discard(char *, size_t s, size_t n, void *) { return s * n; }
 bool http_put(const std::string &url, const std::string &body, const std::string &content_type,
               const HttpOptions &opt, std::string *err) {
   using namespace curl;
-  static Api api = load();  // one dlopen per process
-  if (!api.ok()) { if (err) *err = "libcurl not available"; return false; }
-
-  static bool global_done = false;
-  if (!global_done) { api.global_init(CURL_GLOBAL_DEFAULT); global_done = true; }
+  static Api api = load();  // one dlopen and one global init per process
+  if (!api.ok) { if (err) *err = "libcurl not available"; return false; }
 
   CURL *h = api.easy_init();
   if (!h) { if (err) *err = "curl_easy_init failed"; return false; }
@@ -123,10 +104,6 @@ bool http_put(const std::string &url, const std::string &body, const std::string
   api.slist_free_all(headers);
   api.easy_cleanup(h);
   return ok;
-}
-
-bool http_put_json(const std::string &url, const std::string &body, const HttpOptions &opt, std::string *err) {
-  return http_put(url, body, "application/json", opt, err);
 }
 
 }  // namespace ext
