@@ -6,13 +6,6 @@ collector. nccl-tests here
 means CoreWeave's fork of NVIDIA nccl-tests, `coreweave/nccl-tests-json`, which carries the hook
 points.
 
-The library compiles and passes its GPU-free tests on the host and inside the official
-nccl-tests devel image. The fork builds with and without `EXT_DIR`, with MPI on and off, and adds
-no compiler warnings. Hook symbols appear only in the `EXT_DIR` binaries. Without a GPU, the stock
-and extension binaries are identical in stdout, stderr and exit code apart from the PID, and the
-extension still reaches finalize on the CUDA-error exit path. On a GPU node the extension adds no
-measurable overhead and leaves the stdout structure unchanged.
-
 ## Layout
 
 - `include/nccl_tests_ext.h` is the hook contract and the only header nccl-tests includes.
@@ -47,16 +40,6 @@ From the nccl-tests branch with the hook points:
 `-ldl`. Without `EXT_DIR` the fork builds exactly as before and every hook is an empty
 statement. Build this library with the same compiler family as the nccl-tests host
 compiler, the one given to `-ccbin`, since it is linked into the nvcc link step.
-
-## Compile check without a GPU
-
-    tools/build-in-image.sh [image] [fork-dir]
-
-This pulls the official `nccl-tests` devel image, which has nvcc, NCCL and HPC-X MPI, builds
-this library and runs its tests with the image's compiler, then builds the fork four ways
-into `build/image-build/`. The four ways are stock and `EXT_DIR`, each with MPI=0 and MPI=1,
-for one GPU architecture by default. Compiling needs no GPU. Only running does. The image
-ships `libcurl.so.4`, so the `dlopen` path works there.
 
 ## Hook points in nccl-tests
 
