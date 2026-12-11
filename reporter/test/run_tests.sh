@@ -25,9 +25,11 @@ fail() { FAIL=$((FAIL+1)); echo "FAIL  $*"; }
 check() { local d=$1; shift; if eval "$@"; then ok "$d"; else fail "$d"; fi; }
 
 # run NAME [VAR=value ...] runs the fake with a clean reporter environment plus the given variables.
+# It first forgets what the mock received, unless KEEP_MOCK is set.
 RC=0; ELAPSED=0
 run() {
   local name=$1; shift
+  [[ -n ${KEEP_MOCK:-} ]] || reset_mock
   local t0; t0=$(date +%s.%N)
   # Scrub ambient reporter settings, every variable under a recorded prefix and the Slurm job
   # id so row counts do not depend on the surrounding environment. Container images set NCCL_*.
@@ -53,7 +55,6 @@ check "inactive: stderr empty"                  '[[ ! -s $WORK/t1.err ]]'
 check "inactive: stdout is the test banner"     'grep -q "Collective test concluded" $WORK/t1.out'
 
 echo "# active: delivery and row content"
-reset_mock
 run t2 NCCL_TESTS_REPORT_URL="$URL" NCCL_DEBUG=INFO NCCL_IB_HCA=mlx5_0 NCCL_VERSION=2.30.4-1 \
        NCCL_COMM_ID=10.0.0.1:1234 NCCL_TOPO_FILE=/home/user/topo.xml NCCL_MY_SECRET=x \
        NCCL_API_TOKEN=t NCCL_IB_PKEY=0x8001 UCX_TLS=rc_x,cuda_copy UCX_IB_PKEY=0x8002 \
@@ -111,7 +112,6 @@ check "facts: no uuid context when unknown"     '[[ $(rows ctx nccl-test-node-fa
 check "facts: device node wins, name trimmed"   '[[ $(rows ctx nccl-test-node-facts gpu node gpu=0) == fakehost-01 && "$(rows ctx nccl-test-node-facts gpu device_name gpu=0)" == "NVIDIA GB300" ]]'
 
 echo "# only the writer rank sends"
-reset_mock
 run t3 NCCL_TESTS_REPORT_URL="$URL" FAKE_WRITER=0
 check "non-writer: no request"                  '[[ $(npaths) -eq 0 && $RC -eq 0 ]]'
 
@@ -122,19 +122,16 @@ check "unreachable: silent"                     '[[ ! -s $WORK/t4.err ]]'
 check "unreachable: bounded delay (<3 s)"       'python3 -c "import sys; sys.exit(0 if $ELAPSED < 3 else 1)"'
 
 echo "# failing test"
-reset_mock
 run t5 NCCL_TESTS_REPORT_URL="$URL" FAKE_RC=7 FAKE_ERR="NCCL error: unhandled system error"
 check "failing: exit code 7 passes through"     '[[ $RC -eq 7 ]]'
 check "failing: verdict FAIL, returncode 7"     '[[ $(rows ctx nccl-test-metric returncode verdict) == FAIL && $(rows value nccl-test-metric returncode) == 7 ]]'
 check "failing: error_message config row"       '[[ $(rows count nccl-test-config error_message) -eq 1 ]]'
 
 echo "# wrong elements"
-reset_mock
 run t6 NCCL_TESTS_REPORT_URL="$URL" FAKE_WRONG=1
 check "wrong_elements summed per size"          '[[ $(rows value nccl-test-metric wrong_elements message_size=64) == 3 ]]'
 
 echo "# client-side limits"
-reset_mock
 BIG=$(head -c 40000 /dev/zero | tr '\0' a)
 TAGS=(); for i in $(seq 70); do TAGS+=("NCCL_TESTS_REPORT_TAG_T$(printf %03d "$i")=v"); done
 run t7 NCCL_TESTS_REPORT_URL="$URL" "NCCL_TESTS_REPORT_TAG_BIG=$BIG" "NCCL_TESTS_REPORT_TAG_Weird-Name=x" "NCCL_IB_HCA=$BIG$BIG" "${TAGS[@]}"
@@ -144,7 +141,6 @@ check "limits: strings clipped to 32 KiB"       'x=$(rows maxstr) && [[ $x -le 3
 check "limits: at most 64 context keys"         'x=$(rows maxkeys) && [[ $x -le 64 ]]'
 
 echo "# switches"
-reset_mock
 run t8 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT=0
 check "NCCL_TESTS_REPORT=0 disables"            '[[ $(npaths) -eq 0 ]]'
 run t9 NCCL_TESTS_REPORT_URL=""
@@ -152,56 +148,39 @@ check "empty URL disables"                      '[[ $(npaths) -eq 0 ]]'
 echo "$URL" > "$WORK/url"
 run t10 NCCL_TESTS_REPORT_URL_FILE="$WORK/url"
 check "URL from a mounted file"                 '[[ $(npaths) -eq 1 ]]'
-reset_mock
-run t11 NCCL_TESTS_REPORT_URL="$URL"; run t12 NCCL_TESTS_REPORT_URL="$URL"
+run t11 NCCL_TESTS_REPORT_URL="$URL"; KEEP_MOCK=1 run t12 NCCL_TESTS_REPORT_URL="$URL"
 check "two runs get two distinct run ids"       '[[ $(npaths) -eq 2 && $(sort -u $WORK/m.paths | wc -l) -eq 2 ]]'
-reset_mock
 run t13 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_RUN_ID=my-run-1
 check "run id override in the path"             '[[ $(cat $WORK/m.paths) == /v2/runs/my-run-1/results ]]'
-reset_mock
 run t14 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_DEBUG=1 NCCL_TESTS_REPORT_AUTH_HEADER="X-Test: secret"
 check "debug: logs to stderr"                   'grep -q "\[nccl-tests-ext\] delivered" $WORK/t14.err'
 check "debug: stdout still identical"           'cmp -s $WORK/t1.out $WORK/t14.out'
 check "auth header forwarded"                   'grep -q "auth=secret" $WORK/m.meta'
 
 echo "# default-on: detection by resolving a collector host, only inside a cluster"
-printf 'nameserver 10.0.0.10
-search team-a.svc.cluster.local svc.cluster.local cluster.local
-' > "$WORK/resolv.k8s"
-printf 'nameserver 192.168.1.1
-search home.lan
-' > "$WORK/resolv.laptop"
-printf 'nameserver 10.0.0.10
-search verify-b.svc.cluster.local svc.cluster.local cluster.local
-' > "$WORK/resolv.skip"
-reset_mock
+# resolv NAME DOMAINS writes a resolv.conf with that search line. Only the search line is read.
+resolv() { printf 'nameserver 10.0.0.10\nsearch %s\n' "$2" > "$WORK/resolv.$1"; }
+resolv k8s "team-a.svc.cluster.local svc.cluster.local cluster.local"
+resolv laptop "home.lan"
+resolv skip "verify-b.svc.cluster.local svc.cluster.local cluster.local"
 run d1 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT"
 check "default-on: in a cluster, host resolves, request sent"   '[[ $RC -eq 0 && $(npaths) -eq 1 ]]'
 check "default-on: default path and run id used"                'grep -Eq "^/v2/runs/[0-9a-f-]{36}/results$" $WORK/m.paths'
 check "default-on: rows pass the API rules"                      '[[ $(validation) == PASS ]]'
 check "default-on: stdout still identical"                       'cmp -s $WORK/t1.out $WORK/d1.out'
-reset_mock
 run d2 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_HOSTS="no-such-host.invalid,127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT"
 check "default-on: first candidate fails, second resolves"       '[[ $(npaths) -eq 1 ]]'
-reset_mock
 run d3 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.laptop" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT"
 check "default-on: outside a cluster, no request"                '[[ $(npaths) -eq 0 && $RC -eq 0 ]]'
 run d4 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_HOSTS="no-such-host.invalid" NCCL_TESTS_REPORT_PORT="$PORT"
 check "default-on: no candidate resolves, no request, exit unchanged" '[[ $(npaths) -eq 0 && $RC -eq 0 ]]'
 check "default-on: unresolved lookup stays quick (<5 s)"         'python3 -c "import sys; sys.exit(0 if $ELAPSED < 5 else 1)"'
-printf 'nameserver 10.0.0.10
-search team-a.devcluster.local cluster.local.example.com
-' > "$WORK/resolv.lookalike"
-reset_mock
+resolv lookalike "team-a.devcluster.local cluster.local.example.com"
 run d3b NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.lookalike" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT"
 check "default-on: a look-alike search domain is not a cluster" '[[ $(npaths) -eq 0 && $RC -eq 0 ]]'
-printf 'nameserver 10.0.0.10
-search cluster.local.
-' > "$WORK/resolv.dot"
-reset_mock
+resolv dot "cluster.local."
 run d3c NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.dot" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT"
 check "default-on: cluster.local with a trailing dot is a cluster" '[[ $(npaths) -eq 1 ]]'
-reset_mock
 run d5 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s"
 check "default-on: no candidate hosts configured, no request"    '[[ $(npaths) -eq 0 ]]'
 echo "# skip list"
@@ -211,7 +190,6 @@ run d7 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.skip" NCCL_TESTS_REPORT_HOSTS
 check "skip list: namespace from resolv.conf search domain is skipped" '[[ $(npaths) -eq 0 ]]'
 run d8 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.skip" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT" NCCL_TESTS_REPORT_SKIP_NAMESPACES="verify-a,verify-b" NCCL_TESTS_REPORT=1
 check "skip list: NCCL_TESTS_REPORT=1 overrides the skip"        '[[ $(npaths) -eq 1 ]]'
-reset_mock
 run d9 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.laptop" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT" NCCL_TESTS_REPORT=1
 check "forced: NCCL_TESTS_REPORT=1 reports outside a cluster"    '[[ $(npaths) -eq 1 ]]'
 run d10 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT" NCCL_TESTS_REPORT_DEBUG=1
@@ -220,48 +198,36 @@ run d11 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.laptop" NCCL_TESTS_REPORT_DE
 check "debug: inactive reason logged"                            'grep -q "inactive, no endpoint configured and no candidate hosts" $WORK/d11.err'
 
 echo "# review fixes"
-reset_mock
 run e1 NCCL_TESTS_REPORT_URL="" NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT"
 check "opt-out: empty NCCL_TESTS_REPORT_URL beats candidate hosts" '[[ $(npaths) -eq 0 && $RC -eq 0 ]]'
-reset_mock
 run e2 NCCL_TESTS_REPORT_URL="$URL" FAKE_NSIZES=5000
 check "cap: more than 4096 result lines sends nothing, exit unchanged" '[[ $(npaths) -eq 0 && $RC -eq 0 ]]'
-reset_mock
 run e3 NCCL_TESTS_REPORT_URL="$URL" FAKE_CPUTIME=1
 check "cpu time: no latency rows under -C 1"     '[[ $(npaths) -eq 1 && $(rows count nccl-test-metric latency) -eq 0 && $(rows count nccl-test-metric latency_in_place) -eq 0 ]]'
 check "cpu time: sent as cpu_time instead"       '[[ $(rows count nccl-test-metric cpu_time) -eq 10 && $(rows count nccl-test-metric cpu_time_in_place) -eq 10 ]]'
 check "cpu time: bandwidth rows still present"   '[[ $(rows count nccl-test-metric bandwidth) -eq 11 ]]'
-reset_mock
 run e5 NCCL_TESTS_REPORT_URL="$URL" FAKE_CYCLES=3 FAKE_CHECK=120.5 FAKE_OOB=2
 check "cycles: run-level cycles row"             '[[ $(rows value nccl-test-metric cycles) == 3.0 || $(rows value nccl-test-metric cycles) == 3 ]]'
 check "cycles: rows tagged with their cycle"     '[[ "$(rows ctx nccl-test-metric latency cycle message_size=4K cycle=2)" == 2 || "$(rows ctx nccl-test-metric latency cycle message_size=4K cycle=2.0)" == 2.0 ]]'
 check "footer: min_bandwidth_check and out_of_bounds" '[[ $(rows value nccl-test-metric min_bandwidth_check) == 120.5 && ( $(rows value nccl-test-metric out_of_bounds) == 2 || $(rows value nccl-test-metric out_of_bounds) == 2.0 ) ]]'
-reset_mock
 run e6 NCCL_TESTS_REPORT_URL="$URL" FAKE_TYPES=2
 check "types: a sweep per type is not a cycle"   '[[ $(rows count nccl-test-metric cycles) -eq 0 && "$(rows ctx nccl-test-metric latency cycle message_size=4K dtype=half)" == None ]]'
-reset_mock
 run e7 NCCL_TESTS_REPORT_URL="$URL" FAKE_TYPES=2 FAKE_CYCLES=2
 check "types: cycles counted within each type"   '[[ ( $(rows value nccl-test-metric cycles) == 2 || $(rows value nccl-test-metric cycles) == 2.0 ) && "$(rows ctx nccl-test-metric latency cycle message_size=4K dtype=half cycle=1)" == 1* ]]'
-reset_mock
 # -b 8 -e 16 -i 1 with float rounds each requested size down to whole elements.
 ROUNDED=(FAKE_SIZES=8,8,8,8,12,12,12,12,16 FAKE_MIN=8 FAKE_MAX=16 FAKE_STEP=1 FAKE_FACTOR=1)
 run e8 NCCL_TESTS_REPORT_URL="$URL" "${ROUNDED[@]}"
 check "cycles: repeated rounded sizes are one cycle" '[[ $(rows count nccl-test-metric cycles) -eq 0 && $(rows count nccl-test-metric latency) -eq 9 ]]'
-reset_mock
 run e9 NCCL_TESTS_REPORT_URL="$URL" "${ROUNDED[@]}" FAKE_CYCLES=2
 check "cycles: rounded sizes counted from run_config" '[[ ( $(rows value nccl-test-metric cycles) == 2 || $(rows value nccl-test-metric cycles) == 2.0 ) && "$(rows ctx nccl-test-metric latency cycle message_size=8 cycle=1)" == 1* ]]'
-reset_mock
 run e10 NCCL_TESTS_REPORT_URL="$URL" FAKE_SIZES=64 FAKE_MIN=64 FAKE_MAX=64 FAKE_STEP=1 FAKE_FACTOR=1 FAKE_CYCLES=3
 check "cycles: a single size repeated is one cycle per line" '[[ $(rows value nccl-test-metric cycles) == 3* ]]'
-reset_mock
 run e11 NCCL_TESTS_REPORT_URL="$URL" FAKE_WRITER=0 FAKE_SHARED_RUN_ID=x FAKE_PAYLOAD_OUT="$WORK/libs.payload"
 check "libraries: every process sends its versions at process_end, without log upload" 'grep -q "^L node=" "$WORK/libs.payload" && grep -q "kernel_release=" "$WORK/libs.payload"'
 printf '\nL node=fakehost-02.example&libsharp_coll=libsharp_coll.so.5.2.0' > "$WORK/peer-libs.payload"
-reset_mock
 run e12 NCCL_TESTS_REPORT_URL="$URL" FAKE_PEER_PAYLOAD="$WORK/peer-libs.payload"
 check "libraries: a peer's process_end versions reach its node facts" '[[ $(rows value nccl-test-node-facts libsharp_coll node=fakehost-02) == libsharp_coll.so.5.2.0 ]] && ! rows value nccl-test-node-facts libsharp_coll node=fakehost-01 >/dev/null 2>&1'
 check "libraries: node facts still carry the pre-init versions" '[[ -n "$(rows value nccl-test-node-facts kernel_release node=fakehost-02)" ]]'
-reset_mock
 run e4 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_MAX_TIME=0 NCCL_TESTS_REPORT_CONNECT_TIMEOUT=0
 check "timeouts: zero falls back to the defaults and still sends" '[[ $(npaths) -eq 1 ]]'
 
@@ -270,12 +236,9 @@ AURL="http://127.0.0.1:$PORT/v1/runs/{run_id}/artifacts/{file}"
 SHORT=$(hostname | cut -d. -f1)
 printf 'NCCL INFO fake debug line\n' > "$WORK/dbg.$SHORT.log"
 printf '{"fake": true}\n' > "$WORK/out.json"
-status_of() { python3 test/rows.py "$WORK/m.body" ctx nccl-test-config log_status "$1" 2>/dev/null; }
 statuses() { python3 -c "import json,sys;r=json.load(open(sys.argv[1]));print(' '.join(sorted(x['value'] for x in r if x['name']=='log_status')))" "$WORK/m.body"; }
-reset_mock
 run l1 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "logs: off unless NCCL_TESTS_REPORT_LOGS=1"   '[[ $(nartifacts) -eq 0 && $(npaths) -eq 1 && $(rows count nccl-test-config log_status) -eq 0 ]]'
-reset_mock
 EXTRA_ARGS="-J $WORK/out.json" run l2 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "logs: debug file goes to the artifact endpoint" '[[ $RC -eq 0 && $(nartifacts) -eq 1 && $(npaths) -eq 1 ]]'
 check "logs: the -J file is never uploaded"         '! grep -q "\.json$" "$WORK/m.artifacts"'
@@ -290,64 +253,49 @@ check "no artifact endpoint: only the results are sent" '[[ $RC -eq 0 && $(narti
 check "no artifact endpoint: result rows untouched"     '[[ $(validation) == PASS && $(rows count nccl-test-metric bandwidth) -eq 11 ]]'
 check "no artifact endpoint: status says so"            '[[ $(statuses) == no_artifact_endpoint ]]'
 check "no artifact endpoint: no log content in the results" '! grep -q "fake debug line" "$WORK/m.body"'
-reset_mock
 run l4 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="http://127.0.0.1:9/v1/runs/{run_id}/artifacts/{file}" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "failed upload: status failed, results still sent" '[[ $RC -eq 0 && $(npaths) -eq 1 && $(statuses) == failed ]]'
 check "failed upload: no log content in the results"     '! grep -q "fake debug line" "$WORK/m.body"'
 printf 'NCCL INFO peer node line\n' > "$WORK/peer.log"
-reset_mock
 run l5p NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/peer.log" FAKE_WRITER=0 FAKE_SHARED_RUN_ID=x FAKE_PAYLOAD_OUT="$WORK/peer.payload"
 check "peer: a non-writer process uploads its own log"  '[[ $(nartifacts) -eq 1 && $(npaths) -eq 0 ]] && grep -q "^/v1/runs/x/artifacts/" "$WORK/m.artifacts"'
 check "peer: hands rank 0 one line and no content"      '[[ $(wc -l < "$WORK/peer.payload") -le 1 ]] && ! grep -q "peer node line" "$WORK/peer.payload"'
-reset_mock
 run l5 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/dbg.%h.log" FAKE_PEER_PAYLOAD="$WORK/peer.payload"
 check "peer: rank 0 records every process's status"     '[[ $(statuses) == "delivered delivered" && $(rows count nccl-test-config log_status) -eq 2 ]]'
 reset_mock
 run l6 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" FAKE_PEER_PAYLOAD="$WORK/peer.payload"
 check "status: a process without NCCL_DEBUG_FILE"       '[[ $(statuses) == "delivered no_debug_file" ]]'
-reset_mock
 run l7 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/nope.%h.log"
 check "status: a missing debug file"               '[[ $(statuses) == missing && $(nartifacts) -eq 0 ]]'
 python3 -c "import sys;open(sys.argv[1],'w').write(''.join('line %06d '%i + 'x'*90 + '\n' for i in range(40000)))" "$WORK/big.log"
-reset_mock
 run l9 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/big.log" NCCL_TESTS_REPORT_LOG_MAX_MIB=1
 check "over the limit: not sent, status over_limit"  '[[ $(nartifacts) -eq 0 && $(statuses) == over_limit && $(npaths) -eq 1 ]]'
 check "over the limit: file size recorded"           'b=$(rows ctx nccl-test-config log_status bytes) && [[ ${b%.0} == $(stat -c %s "$WORK/big.log") ]]'
 if [[ $(id -u) -ne 0 ]]; then
   cp "$WORK/dbg.$SHORT.log" "$WORK/locked.log"; chmod 000 "$WORK/locked.log"
-  reset_mock
   run l9r NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/locked.log"
   check "status: an unreadable debug file"          '[[ $(statuses) == unreadable && $(nartifacts) -eq 0 ]]'
   chmod 600 "$WORK/locked.log"
 fi
-reset_mock
 run l10 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_ARTIFACT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "logs: artifact host found in a cluster"      '[[ $(nartifacts) -eq 1 && $(statuses) == delivered ]]'
-reset_mock
 run l10b NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_HOSTS="no-such-host.invalid" NCCL_TESTS_REPORT_ARTIFACT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "logs: no results host resolves, no log is sent" '[[ $RC -eq 0 && $(nartifacts) -eq 0 && $(npaths) -eq 0 ]]'
-reset_mock
 run l10c NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_RESOLV_CONF="$WORK/resolv.k8s" NCCL_TESTS_REPORT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_ARTIFACT_HOSTS="127.0.0.1" NCCL_TESTS_REPORT_PORT="$PORT" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "logs: results host resolves, log and results sent" '[[ $(nartifacts) -eq 1 && $(npaths) -eq 1 && $(statuses) == delivered ]]'
 printf 'pct\n' > "$WORK/pct%.log"
-reset_mock
 run l11 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/pct%%.log"
 check "logs: %% in NCCL_DEBUG_FILE is a literal %"  '[[ $(nartifacts) -eq 1 ]]'
-reset_mock
 run l12 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/dbg.%h.log" FAKE_NO_END=1
 check "older fork: the writer still uploads its own log" '[[ $(nartifacts) -eq 1 && $(statuses) == delivered ]]'
-reset_mock
 run l13 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_DEBUG_FILE="$WORK/dbg.%h.log" FAKE_WRITER=0 FAKE_NO_END=1
 check "older fork: other ranks send nothing"        '[[ $(npaths) -eq 0 && $(nartifacts) -eq 0 ]]'
 LONG_ID=run-$(printf 'x%.0s' $(seq 70))
-reset_mock
 run l14 NCCL_TESTS_REPORT_URL="$URL" NCCL_TESTS_REPORT_RUN_ID="$LONG_ID"
 check "run id: an override longer than the exchange stays whole" '[[ $(results_run_id) == "$LONG_ID" ]]'
 FIXED_URL="http://127.0.0.1:$PORT/v2/runs/fixed-run/results"
-reset_mock
 run l15 NCCL_TESTS_REPORT_URL="$FIXED_URL" NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "fixed results URL without a run id: log not sent" '[[ $(nartifacts) -eq 0 && $(statuses) == no_run_id && $(npaths) -eq 1 ]]'
-reset_mock
 run l16 NCCL_TESTS_REPORT_URL="$FIXED_URL" NCCL_TESTS_REPORT_RUN_ID=fixed-run NCCL_TESTS_REPORT_LOGS=1 NCCL_TESTS_REPORT_ARTIFACT_URL="$AURL" NCCL_DEBUG_FILE="$WORK/dbg.%h.log"
 check "fixed results URL with its run id: artifact" '[[ $(nartifacts) -eq 1 ]] && grep -q "^/v1/runs/fixed-run/artifacts/" "$WORK/m.artifacts"'
 
