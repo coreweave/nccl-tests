@@ -23,13 +23,16 @@ measurable overhead and leaves the stdout structure unchanged.
 - `src/rows.*` holds the row model and the API limits. Keys are at most 64 characters, a row
   has at most 64 keys, strings are at most 32 KiB, reserved names are rejected and numbers must
   be finite. It also writes the compact JSON.
-- `src/config.*` reads the environment and the mounted file. An empty URL means inactive.
+- `src/config.*` reads the environment and the mounted files and decides whether the reporter
+  is active.
 - `src/http.*` makes one PUT through libcurl loaded with `dlopen`. No curl headers are needed
   to build. A missing libcurl at run time means not delivered, never a crash.
+- `src/libs.*` collects the system and library versions, and `src/logs.*` finds and reads the
+  NCCL debug log.
 - `src/util.*` has UUIDv7, ISO timestamps, size labels and version formatting.
 - `test/` has `fake_run.cc`, which drives the hooks like `all_reduce_perf` does,
-  `mock_endpoint.py`, which validates rows against the API rules, and `run_tests.sh`, which runs
-  the scenarios.
+  `mock_endpoint.py`, which validates rows against the API rules, `rows.py`, which queries what
+  the mock received, and `run_tests.sh`, which runs the scenarios.
 
 ## Build
 
@@ -38,7 +41,7 @@ measurable overhead and leaves the stdout structure unchanged.
 
 From the nccl-tests branch with the hook points:
 
-    make -C src EXT_DIR=/path/to/nccl-tests-ext [MPI=1 ...]
+    make -C src EXT_DIR=/path/to/reporter [MPI=1 ...]
 
 `EXT_DIR` adds `-DNCCL_TESTS_EXTENSION -I$(EXT_DIR)/include` and links the library and
 `-ldl`. Without `EXT_DIR` the fork builds exactly as before and every hook is an empty
@@ -71,7 +74,7 @@ The fork's `src/ext_hooks.h` defines the macros that wrap each call.
 | `nccl_tests_ext_process_end` and `_process_end_gathered` | `run()`, after the footer and before `MPI_Finalize`, on every process | each process's end-of-run text, gathered to rank 0 with `MPI_Gatherv`: its log outcome, then its node and library versions |
 | `nccl_tests_ext_footer` | `writeResultFooter` | out-of-bounds count, average bus bandwidth, minimum-bandwidth check, run uuid |
 | `nccl_tests_ext_error` | `writeErrors` | last NCCL error text |
-| `nccl_tests_ext_finalize` | `main()`, after `run()` returns, on every process | result code, then the writer builds and sends, and each process uploads its logs when asked |
+| `nccl_tests_ext_finalize` | `main()`, after `run()` returns, on every process | result code, then the writer builds and sends |
 
 Two small changes to the fork go beyond the hook lines. The device-record parse loop runs
 when `write_json || NCCL_TESTS_EXT_ENABLED`, while JSON output is still written only under
@@ -123,7 +126,8 @@ Environment variables override the build-time defaults.
 | `NCCL_TESTS_REPORT_LOG_MAX_TIME` | Seconds per upload. Default 30. |
 
 Behavior. The reporter never changes stdout, stderr or the exit code. It makes one attempt
-with short timeouts and no retries. Only the writer rank sends. No URL means no work at all.
+with short timeouts and no retries. Only the writer rank sends the results. An inactive
+reporter does no work at all.
 Name resolution of the candidate hosts shares one deadline, the connect timeout. Zero
 timeouts fall back to the defaults. A run that produces more than 4096 result lines, such as
 `-N 0`, stops recording and sends nothing.
@@ -212,8 +216,7 @@ file, and its own `NCCL_TESTS_REPORT_*` settings. Of those settings only the val
   `redop` and `root`, plus the common keys `node`, `namespace`, `test_name`, `topology=collective`,
   `nccl_version`, `nccl_library_version`, `nccl_headers_version`, `nccl_tests_version`,
   `cuda_version`, `image`, `job_id`, `uuid`, `started_at`, `ended_at` and `tag_*`.
-  `namespace` is the pod namespace when the reporter can discover it, from the service account
-  file or the first `resolv.conf` search domain, and is absent otherwise.
+  `namespace` is absent when the pod namespace cannot be discovered.
 - `nccl-test-config` has the listed environment variables below with `source=environment`, the test's settings
   with `source=test_config`, `argv` with `source=command_line`, `error_message` with
   `source=errors` with up to 4000 characters each, and system and library versions with `source=library`. The library rows are
