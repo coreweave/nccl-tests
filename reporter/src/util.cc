@@ -1,5 +1,6 @@
 #include "util.h"
 
+#include <stdlib.h>
 #include <sys/random.h>
 #include <unistd.h>
 
@@ -69,6 +70,13 @@ std::string hostname() {
   buf[sizeof(buf) - 1] = '\0';
   return buf;
 }
+
+std::string env_or(const char *name, const char *dflt) {
+  const char *v = getenv(name);
+  return v && *v ? v : dflt;
+}
+
+bool env_is(const char *name, const char *value) { return env_or(name) == value; }
 
 std::string humanize_size(unsigned long long n) {
   struct { const char *u; unsigned long long div; } units[] = {{"G", 1ULL << 30}, {"M", 1ULL << 20}, {"K", 1ULL << 10}};

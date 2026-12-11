@@ -429,12 +429,7 @@ void nccl_tests_ext_init(int argc, char **argv, char **envp) {
   if (s.initialized) return;
   s.initialized = true;
   s.cfg = load_config(envp);
-  if (!s.cfg.active) {
-    // load_config returned before it read the debug switch, so read it here for the one line.
-    const char *d = getenv("NCCL_TESTS_REPORT_DEBUG");
-    if (d && strcmp(d, "1") == 0) fprintf(stderr, "[nccl-tests-ext] inactive, %s\n", s.cfg.reason.c_str());
-    return;
-  }
+  if (!s.cfg.active) { dbg("inactive, %s", s.cfg.reason.c_str()); return; }
   s.t0 = now_realtime();
   s.node = hostname();
   s.run_id = s.cfg.run_id_override.empty() ? uuid_v7() : s.cfg.run_id_override;

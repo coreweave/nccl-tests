@@ -16,9 +16,7 @@ struct Config {
   std::vector<std::string> candidate_hosts;  // tried in order when pending, from the build default or NCCL_TESTS_REPORT_HOSTS
   int default_port = 4318;      // plain listener of the collector, NCCL_TESTS_REPORT_PORT
   std::string default_path = "/v2/runs/{run_id}/results";
-  std::vector<std::string> skip_namespaces;  // pod namespaces that never report, from the build default or NCCL_TESTS_REPORT_SKIP_NAMESPACES
   std::string pod_namespace;    // from the service account file, else the first resolv.conf search domain
-  bool in_cluster = false;      // resolv.conf has a cluster.local search domain
   std::string url;              // may contain {run_id}
   std::string run_id_override;  // NCCL_TESTS_REPORT_RUN_ID
   std::string auth_header;      // NCCL_TESTS_REPORT_AUTH_HEADER, sent verbatim as one header line

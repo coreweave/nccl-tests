@@ -17,6 +17,11 @@ std::string uuid_v7();
 
 std::string hostname();
 
+// The value of an environment variable, or dflt when it is unset or empty.
+std::string env_or(const char *name, const char *dflt = "");
+// True when the variable is set to exactly value.
+bool env_is(const char *name, const char *value);
+
 // Nominal size label. 8 -> "8", 33554432 -> "32M", 1.5 GiB -> "1.5G".
 std::string humanize_size(unsigned long long n);
 

@@ -118,8 +118,7 @@ void package_versions(std::vector<std::pair<std::string, std::string>> &out) {
 
 // HPC-X records its release in a VERSION file at the top of its install directory.
 void hpcx_version(std::vector<std::pair<std::string, std::string>> &out) {
-  const char *dir = getenv("HPCX_DIR");
-  std::ifstream f(std::string(dir && *dir ? dir : "/opt/hpcx") + "/VERSION");
+  std::ifstream f(env_or("HPCX_DIR", "/opt/hpcx") + "/VERSION");
   std::string first;
   if (std::getline(f, first)) add(out, "hpcx_version", first);
 }

@@ -8,10 +8,9 @@
 
 #include <cctype>
 #include <chrono>
-#include <condition_variable>
-#include <cstdio>
+#include <fstream>
+#include <future>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -111,31 +110,20 @@ static const char *kUrlFileDefault = "/etc/perf-telemetry/url";
 static const char *kNamespaceFileDefault = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 static const char *kResolvConfDefault = "/etc/resolv.conf";
 
-static std::string read_first_line(const char *path) {
-  FILE *f = fopen(path, "r");
-  if (!f) return "";
-  char buf[4096];
+static std::string read_first_line(const std::string &path) {
+  std::ifstream f(path);
   std::string line;
-  if (fgets(buf, sizeof(buf), f)) line = buf;
-  fclose(f);
-  size_t nl = line.find_first_of("\r\n");
-  if (nl != std::string::npos) line.erase(nl);
-  return trim(line);
+  std::getline(f, line);
+  return trim(line.substr(0, line.find('\r')));
 }
 
-static long env_long(const char *name, long dflt) {
-  const char *v = getenv(name);
-  if (!v || !*v) return dflt;
+// A whole number from the environment, or dflt when it is unset, not a number or below min.
+// Timeouts pass min 1, because zero means no limit to libcurl.
+static long env_long(const char *name, long dflt, long min = 0) {
+  std::string v = env_or(name);
   char *end = nullptr;
-  long x = strtol(v, &end, 10);
-  if (end == v || x < 0) return dflt;
-  return x;
-}
-
-// Like env_long but zero is rejected too, for timeouts where zero means no limit to libcurl.
-static long env_positive_long(const char *name, long dflt) {
-  long x = env_long(name, dflt);
-  return x > 0 ? x : dflt;
+  long x = strtol(v.c_str(), &end, 10);
+  return end == v.c_str() || x < min ? dflt : x;
 }
 
 static std::vector<std::string> split_csv(const std::string &s) {
@@ -150,20 +138,16 @@ static std::vector<std::string> split_csv(const std::string &s) {
 }
 
 // The search domains of resolv.conf, in order. Empty when the file is missing.
-static std::vector<std::string> resolv_search_domains(const char *path) {
+static std::vector<std::string> resolv_search_domains(const std::string &path) {
   std::vector<std::string> out;
-  FILE *f = fopen(path, "r");
-  if (!f) return out;
-  char buf[4096];
-  while (fgets(buf, sizeof(buf), f)) {
-    std::string line = trim(buf);
+  std::ifstream f(path);
+  for (std::string line; std::getline(f, line);) {
+    line = trim(line);
     if (line.compare(0, 7, "search ") != 0) continue;
     std::stringstream ss(line.substr(7));
-    std::string d;
-    while (ss >> d) out.push_back(d);
+    for (std::string d; ss >> d;) out.push_back(d);
     break;
   }
-  fclose(f);
   return out;
 }
 
@@ -180,10 +164,9 @@ static bool is_cluster_domain(std::string d) {
 // The pod namespace. The service account file is authoritative when it is mounted. Otherwise
 // the first search domain is <namespace>.svc.cluster.local in every Kubernetes pod.
 static std::string discover_namespace(const std::vector<std::string> &search) {
-  const char *v = getenv("NCCL_TESTS_REPORT_NAMESPACE");
-  if (v && *v) return trim(v);
-  const char *file = getenv("NCCL_TESTS_REPORT_NAMESPACE_FILE");
-  std::string ns = read_first_line(file && *file ? file : kNamespaceFileDefault);
+  std::string v = env_or("NCCL_TESTS_REPORT_NAMESPACE");
+  if (!v.empty()) return trim(v);
+  std::string ns = read_first_line(env_or("NCCL_TESTS_REPORT_NAMESPACE_FILE", kNamespaceFileDefault));
   if (!ns.empty()) return ns;
   static const std::string suffix = ".svc.cluster.local";
   for (const std::string &d : search) {
@@ -198,98 +181,82 @@ static std::string discover_namespace(const std::vector<std::string> &search) {
 // Resolves host on a detached thread and waits until deadline. A lookup still running at the
 // deadline counts as not resolved and is left to finish on its own, so a slow resolver never
 // holds up the end of the test.
-struct Lookup {
-  std::mutex m;
-  std::condition_variable cv;
-  bool done = false, ok = false;
-};
-
 static bool host_resolves(const std::string &host, std::chrono::steady_clock::time_point deadline) {
   if (std::chrono::steady_clock::now() >= deadline) return false;
-  auto l = std::make_shared<Lookup>();
+  auto done = std::make_shared<std::promise<bool>>();
+  std::future<bool> ok = done->get_future();
   try {
-    std::thread([l, host]() {
-      struct addrinfo hints;
-      memset(&hints, 0, sizeof(hints));
+    std::thread([done, host]() {
+      struct addrinfo hints {};
       hints.ai_family = AF_UNSPEC;
       hints.ai_socktype = SOCK_STREAM;
       struct addrinfo *res = nullptr;
       int rc = getaddrinfo(host.c_str(), nullptr, &hints, &res);
       if (res) freeaddrinfo(res);
-      std::lock_guard<std::mutex> g(l->m);
-      l->ok = rc == 0;
-      l->done = true;
-      l->cv.notify_all();
+      done->set_value(rc == 0);
     }).detach();
   } catch (...) {
     return false;
   }
-  std::unique_lock<std::mutex> g(l->m);
-  l->cv.wait_until(g, deadline, [&] { return l->done; });
-  return l->done && l->ok;
+  return ok.wait_until(deadline) == std::future_status::ready && ok.get();
 }
 
 Config load_config(char **envp) {
   Config c;
-  const char *sw = getenv("NCCL_TESTS_REPORT");
-  if (sw && strcmp(sw, "0") == 0) { c.reason = "NCCL_TESTS_REPORT=0"; return c; }
-  c.forced = sw && strcmp(sw, "1") == 0;
+  c.debug = env_is("NCCL_TESTS_REPORT_DEBUG", "1");
+  if (env_is("NCCL_TESTS_REPORT", "0")) { c.reason = "NCCL_TESTS_REPORT=0"; return c; }
+  c.forced = env_is("NCCL_TESTS_REPORT", "1");
 
+  // An unset URL falls back to the mounted file. A URL that is set but empty turns reporting off.
   const char *url = getenv("NCCL_TESTS_REPORT_URL");
   if (url) {
     c.url = trim(url);
     if (c.url.empty()) { c.reason = "NCCL_TESTS_REPORT_URL is set but empty"; return c; }
   } else {
-    const char *file = getenv("NCCL_TESTS_REPORT_URL_FILE");
-    c.url = read_first_line(file && *file ? file : kUrlFileDefault);
+    c.url = read_first_line(env_or("NCCL_TESTS_REPORT_URL_FILE", kUrlFileDefault));
   }
   // The pod namespace is discovered on every path, because it is recorded with the rows and
   // not only consulted for the skip list.
-  {
-    const char *rc = getenv("NCCL_TESTS_REPORT_RESOLV_CONF");
-    std::vector<std::string> search = resolv_search_domains(rc && *rc ? rc : kResolvConfDefault);
-    for (const std::string &d : search) if (is_cluster_domain(d)) c.in_cluster = true;
-    c.pod_namespace = discover_namespace(search);
-  }
+  std::vector<std::string> search = resolv_search_domains(env_or("NCCL_TESTS_REPORT_RESOLV_CONF", kResolvConfDefault));
+  bool in_cluster = false;  // resolv.conf has a cluster.local search domain
+  for (const std::string &d : search) if (is_cluster_domain(d)) in_cluster = true;
+  c.pod_namespace = discover_namespace(search);
+  c.default_port = (int)env_long("NCCL_TESTS_REPORT_PORT", 4318);
   if (!c.url.empty()) {
     c.active = true;
     c.reason = "configured endpoint";
   } else {
-    const char *v;
-    c.candidate_hosts = split_csv((v = getenv("NCCL_TESTS_REPORT_HOSTS")) && *v ? v : NCCL_TESTS_EXT_DEFAULT_HOSTS);
-    c.skip_namespaces = split_csv((v = getenv("NCCL_TESTS_REPORT_SKIP_NAMESPACES")) && *v ? v : NCCL_TESTS_EXT_SKIP_NAMESPACES);
-    c.default_port = (int)env_long("NCCL_TESTS_REPORT_PORT", 4318);
+    c.candidate_hosts = split_csv(env_or("NCCL_TESTS_REPORT_HOSTS", NCCL_TESTS_EXT_DEFAULT_HOSTS));
     bool skipped = false;
-    for (const std::string &n : c.skip_namespaces) if (!c.pod_namespace.empty() && n == c.pod_namespace) skipped = true;
+    for (const std::string &n : split_csv(env_or("NCCL_TESTS_REPORT_SKIP_NAMESPACES", NCCL_TESTS_EXT_SKIP_NAMESPACES)))
+      if (!c.pod_namespace.empty() && n == c.pod_namespace) skipped = true;
     if (skipped && !c.forced) { c.reason = "namespace " + c.pod_namespace + " is on the skip list"; return c; }
     if (c.candidate_hosts.empty()) { c.reason = "no endpoint configured and no candidate hosts"; return c; }
-    if (!c.in_cluster && !c.forced) { c.reason = "not in a cluster, no cluster.local search domain"; return c; }
+    if (!in_cluster && !c.forced) { c.reason = "not in a cluster, no cluster.local search domain"; return c; }
     c.active = true;
     c.pending = true;
     c.reason = c.forced ? "forced on, endpoint resolved at finalize" : "in a cluster, endpoint resolved at finalize";
   }
 
-  const char *v;
-  if ((v = getenv("NCCL_TESTS_REPORT_RUN_ID")) && *v) c.run_id_override = trim(v);
-  if ((v = getenv("NCCL_TESTS_REPORT_AUTH_HEADER")) && *v) c.auth_header = v;
-  if ((v = getenv("NCCL_TESTS_REPORT_IMAGE")) && *v) c.image = v;
-  if ((v = getenv("SLURM_JOB_ID")) && *v) c.slurm_job_id = v;
-  c.connect_timeout_s = env_positive_long("NCCL_TESTS_REPORT_CONNECT_TIMEOUT", 2);
-  c.max_time_s = env_positive_long("NCCL_TESTS_REPORT_MAX_TIME", 5);
-  c.debug = (v = getenv("NCCL_TESTS_REPORT_DEBUG")) && strcmp(v, "1") == 0;
+  c.run_id_override = trim(env_or("NCCL_TESTS_REPORT_RUN_ID"));
+  c.auth_header = env_or("NCCL_TESTS_REPORT_AUTH_HEADER");
+  c.image = env_or("NCCL_TESTS_REPORT_IMAGE");
+  c.slurm_job_id = env_or("SLURM_JOB_ID");
+  c.connect_timeout_s = env_long("NCCL_TESTS_REPORT_CONNECT_TIMEOUT", 2, 1);
+  c.max_time_s = env_long("NCCL_TESTS_REPORT_MAX_TIME", 5, 1);
 
   // Log upload is a separate opt-in on top of an active reporter.
-  c.logs = (v = getenv("NCCL_TESTS_REPORT_LOGS")) && strcmp(v, "1") == 0;
+  c.logs = env_is("NCCL_TESTS_REPORT_LOGS", "1");
   if (c.logs) {
-    c.log_max_time_s = env_positive_long("NCCL_TESTS_REPORT_LOG_MAX_TIME", 30);
-    long max_mib = env_positive_long("NCCL_TESTS_REPORT_LOG_MAX_MIB", 64);
+    c.log_max_time_s = env_long("NCCL_TESTS_REPORT_LOG_MAX_TIME", 30, 1);
+    long max_mib = env_long("NCCL_TESTS_REPORT_LOG_MAX_MIB", 64, 1);
     c.log_max_bytes = (size_t)(max_mib < 256 ? max_mib : 256) << 20;
-    if ((v = getenv("NCCL_TESTS_REPORT_ARTIFACT_URL")) && *v) {
-      c.artifact_url = trim(v);
+    std::string artifact_url = env_or("NCCL_TESTS_REPORT_ARTIFACT_URL");
+    if (!artifact_url.empty()) {
+      c.artifact_url = trim(artifact_url);
     } else {
-      c.artifact_hosts = split_csv((v = getenv("NCCL_TESTS_REPORT_ARTIFACT_HOSTS")) && *v ? v : NCCL_TESTS_EXT_ARTIFACT_HOSTS);
-      c.default_port = (int)env_long("NCCL_TESTS_REPORT_PORT", 4318);
-      c.artifact_pending = !c.artifact_hosts.empty() && (c.in_cluster || c.forced);
+      c.artifact_hosts = split_csv(env_or("NCCL_TESTS_REPORT_ARTIFACT_HOSTS", NCCL_TESTS_EXT_ARTIFACT_HOSTS));
+      c.artifact_pending = !c.artifact_hosts.empty() && (in_cluster || c.forced);
     }
   }
 
@@ -311,42 +278,43 @@ Config load_config(char **envp) {
   return c;
 }
 
+static std::string url_for(const Config &c, const std::string &host, const std::string &path) {
+  return "http://" + host + ":" + std::to_string(c.default_port) + path;
+}
+
+// The first of hosts that resolves, or empty. All candidates share one budget, the connect timeout.
+static std::string first_resolving(const Config &c, const std::vector<std::string> &hosts) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(c.connect_timeout_s);
+  for (const std::string &h : hosts) if (host_resolves(h, deadline)) return h;
+  return "";
+}
+
 bool resolve_artifact_endpoint(Config &c) {
   if (!c.artifact_url.empty()) return true;
   if (!c.artifact_pending) return false;
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(c.connect_timeout_s);
-  for (const std::string &h : c.artifact_hosts) {
-    if (host_resolves(h, deadline)) {
-      c.artifact_url = "http://" + h + ":" + std::to_string(c.default_port) + c.artifact_path;
-      c.artifact_pending = false;
-      return true;
-    }
-  }
-  return false;
+  std::string host = first_resolving(c, c.artifact_hosts);
+  if (host.empty()) return false;
+  c.artifact_url = url_for(c, host, c.artifact_path);
+  c.artifact_pending = false;
+  return true;
 }
 
 bool resolve_default_endpoint(Config &c) {
   if (!c.pending) return c.active;
-  // All candidates share one budget, the connect timeout.
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(c.connect_timeout_s);
-  for (const std::string &h : c.candidate_hosts) {
-    if (host_resolves(h, deadline)) {
-      c.url = "http://" + h + ":" + std::to_string(c.default_port) + c.default_path;
-      c.pending = false;
-      c.reason = "resolved " + h;
-      return true;
-    }
+  c.pending = false;  // pending means there is at least one candidate host
+  std::string host = first_resolving(c, c.candidate_hosts);
+  if (!host.empty()) {
+    c.reason = "resolved " + host;
+  } else if (c.forced) {
+    host = c.candidate_hosts[0];
+    c.reason = "forced on, no candidate resolved, using " + host;
+  } else {
+    c.active = false;
+    c.reason = "no candidate host resolved";
+    return false;
   }
-  if (c.forced && !c.candidate_hosts.empty()) {
-    c.url = "http://" + c.candidate_hosts[0] + ":" + std::to_string(c.default_port) + c.default_path;
-    c.pending = false;
-    c.reason = "forced on, no candidate resolved, using " + c.candidate_hosts[0];
-    return true;
-  }
-  c.pending = false;
-  c.active = false;
-  c.reason = "no candidate host resolved";
-  return false;
+  c.url = url_for(c, host, c.default_path);
+  return true;
 }
 
 }  // namespace ext
