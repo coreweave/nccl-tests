@@ -5,12 +5,12 @@
 #include <algorithm>
 #include <fstream>
 
+#include "util.h"
+
 namespace ext {
 
 std::string nccl_debug_file_path(const char *pattern, const std::string &host, int pid) {
   if (pattern == nullptr || *pattern == '\0') return "";
-  // NCCL uses the host name up to the first dot.
-  std::string short_host = host.substr(0, host.find('.'));
   std::string out;
   for (const char *p = pattern; *p; ++p) {
     if (*p != '%') { out.push_back(*p); continue; }
@@ -18,7 +18,7 @@ std::string nccl_debug_file_path(const char *pattern, const std::string &host, i
     if (next == '\0') { out.push_back('%'); break; }
     ++p;
     if (next == '%') out.push_back('%');
-    else if (next == 'h') out += short_host;
+    else if (next == 'h') out += short_host(host);  // NCCL uses the name up to the first dot
     else if (next == 'p') out += std::to_string(pid);
     else { out.push_back('%'); out.push_back(next); }
   }
@@ -54,14 +54,10 @@ bool read_file_capped(const std::string &path, size_t max_bytes, std::string *bo
     body->append(chunk, (size_t)got);
   }
   // A read error ends the loop like end of file does, so check for it: an incomplete log is
-  // unreadable, not delivered.
-  if (f.bad()) {
-    body->clear();
-    body->shrink_to_fit();
-    return false;
-  }
-  if (body->size() > max_bytes) {
-    if (size) *size = body->size();
+  // unreadable, not delivered. A file that grew past the limit after stat reports its new size.
+  bool grew = !f.bad() && body->size() > max_bytes;
+  if (grew && size) *size = body->size();
+  if (f.bad() || grew) {
     body->clear();
     body->shrink_to_fit();
     return false;

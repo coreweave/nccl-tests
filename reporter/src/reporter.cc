@@ -80,8 +80,8 @@ std::string pct_decode(const std::string &s) {
   }
   return out;
 }
-std::vector<std::pair<std::string, std::string>> decode_local_info(const std::string &s) {
-  std::vector<std::pair<std::string, std::string>> out;
+Pairs decode_local_info(const std::string &s) {
+  Pairs out;
   size_t start = 0;
   while (start < s.size()) {
     size_t amp = s.find('&', start);
@@ -133,8 +133,6 @@ struct LogOutcome {
   size_t bytes = 0;      // size of the file on disk
 };
 
-typedef std::vector<std::pair<std::string, std::string>> Pairs;
-
 // Adds the keys of `from` that `into` lacks.
 void merge_pairs(Pairs &into, const Pairs &from) {
   for (const auto &kv : from) {
@@ -143,9 +141,6 @@ void merge_pairs(Pairs &into, const Pairs &from) {
     if (!have) into.push_back(kv);
   }
 }
-
-// The host name up to the first dot. The fork reports device host names that way.
-std::string short_host(const std::string &h) { return h.substr(0, h.find('.')); }
 
 // Marks the line a process adds to its process_end payload with its library versions.
 const char kLibsLine[] = "L ";
@@ -197,20 +192,9 @@ void dbg(const char *fmt, ...) {
 
 std::string str(const char *s) { return s ? std::string(s) : std::string(); }
 
-std::string basename_of(const std::string &p) {
-  size_t i = p.find_last_of('/');
-  return i == std::string::npos ? p : p.substr(i + 1);
-}
-
 std::string replace_all(std::string s, const std::string &from, const std::string &to) {
   for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
   return s;
-}
-
-void add_row(std::vector<Row> &rows, const char *kind, const std::string &name, const Value &v,
-             const Context &base, const Context &extra) {
-  Row r;
-  if (make_row(r, kind, kRowVersion, name, v, base, extra)) rows.push_back(std::move(r));
 }
 
 std::vector<Row> build_rows(const State &s, int result_code, const timespec &t1) {
@@ -671,7 +655,7 @@ void nccl_tests_ext_finalize(int result_code) {
     std::vector<Row> rows = build_rows(s, result_code, t1);
     if (rows.empty()) { dbg("no rows; nothing sent"); return; }
     std::string url = replace_all(s.cfg.url, "{run_id}", s.run_id);
-    std::string body = rows_to_json(rows);
+    std::string body = rows_to_json(rows, kRowVersion);
     HttpOptions o{s.cfg.connect_timeout_s, s.cfg.max_time_s, s.cfg.auth_header};
     std::string err;
     dbg("PUT %s (%zu rows, %zu bytes)", url.c_str(), rows.size(), body.size());

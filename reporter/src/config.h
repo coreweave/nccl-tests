@@ -3,8 +3,9 @@
 // never report. With neither a configured url nor a resolvable candidate host the reporter is inactive.
 #pragma once
 #include <string>
-#include <utility>
 #include <vector>
+
+#include "util.h"
 
 namespace ext {
 
@@ -24,8 +25,8 @@ struct Config {
   long connect_timeout_s = 2;   // NCCL_TESTS_REPORT_CONNECT_TIMEOUT
   long max_time_s = 5;          // NCCL_TESTS_REPORT_MAX_TIME
   bool debug = false;           // NCCL_TESTS_REPORT_DEBUG=1 logs to stderr
-  std::vector<std::pair<std::string, std::string>> tags;  // NCCL_TESTS_REPORT_TAG_<NAME> as name and value
-  std::vector<std::pair<std::string, std::string>> recorded_env;  // set variables under the recorded prefixes, credentials removed
+  Pairs tags;  // NCCL_TESTS_REPORT_TAG_<NAME> as name and value
+  Pairs recorded_env;  // set variables under the recorded prefixes, credentials removed
   std::string slurm_job_id;     // SLURM_JOB_ID
   bool logs = false;            // NCCL_TESTS_REPORT_LOGS=1 uploads log files as run artifacts
   std::string artifact_url;     // NCCL_TESTS_REPORT_ARTIFACT_URL, may contain {run_id} and {file}

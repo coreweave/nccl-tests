@@ -71,6 +71,10 @@ std::string hostname() {
   return buf;
 }
 
+std::string short_host(const std::string &host) { return host.substr(0, host.find('.')); }
+
+std::string basename_of(const std::string &path) { return path.substr(path.find_last_of('/') + 1); }
+
 std::string env_or(const char *name, const char *dflt) {
   const char *v = getenv(name);
   return v && *v ? v : dflt;
@@ -95,16 +99,12 @@ std::string humanize_size(unsigned long long n) {
 
 std::string dotted_nccl_version(int code) {
   if (code < 20000) return "";
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%d.%d.%d", code / 10000, code / 100 % 100, code % 100);
-  return buf;
+  return std::to_string(code / 10000) + "." + std::to_string(code / 100 % 100) + "." + std::to_string(code % 100);
 }
 
 std::string cuda_major_minor(int cudart) {
   if (cudart < 1000) return "";
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%d.%d", cudart / 1000, (cudart % 1000) / 10);
-  return buf;
+  return std::to_string(cudart / 1000) + "." + std::to_string(cudart % 1000 / 10);
 }
 
 std::string trim(const std::string &s) {
