@@ -26,7 +26,11 @@ $(LIB): $(OBJS)
 $(BUILDDIR)/foundation_test: test/foundation_test.cc $(LIB)
 > $(CXX) $(CXXFLAGS) $< $(LIB) -ldl -pthread -o $@
 
-test: $(BUILDDIR)/foundation_test
+# Compiles http.cc itself against fake libcurl functions, so it does not link the library.
+$(BUILDDIR)/http_setup_test: test/http_setup_test.cc src/http.cc src/http.h | $(BUILDDIR)
+> $(CXX) $(CXXFLAGS) $< -ldl -o $@
+
+test: $(BUILDDIR)/foundation_test $(BUILDDIR)/http_setup_test
 > BUILDDIR=$(BUILDDIR) bash test/run_tests.sh
 
 clean:

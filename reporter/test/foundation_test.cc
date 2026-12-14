@@ -81,7 +81,9 @@ static std::vector<Row> rows() {
   for (int i = 0; i < 70; ++i) ctx_put(tags, "tag_" + std::to_string(i), std::string("t"));
   for (int i = 0; i < 60; ++i) ctx_put(fields, "field_" + std::to_string(i), (double)i);
   add_row(out, "nccl-test-metric", "bandwidth", Value::number(2), tags, fields);
-  CHECK(out.size() == 2 && out.back().context.size() == kMaxContextEntries);
+  CHECK(out.size() == 2);
+  if (out.size() != 2) return out;  // the checks below read out.back()
+  CHECK(out.back().context.size() == kMaxContextEntries);
   if (out.back().context.size() == kMaxContextEntries)
     CHECK(out.back().context[59].first == "field_59" && out.back().context[60].first == "tag_0");
 
@@ -103,6 +105,8 @@ static std::vector<Row> rows() {
   // Here: one stray byte, three valid sequences, an overlong form, a surrogate and a cut-off one.
   add_row(out, "nccl-test-config", "argv",
           Value::text("a\xFFz \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 \xC0\xAF \xED\xA0\x80 \xE2\x82"), {}, {});
+  CHECK(out.size() == 3);
+  if (out.size() != 3) return out;
   CHECK(rows_to_json({out.back()}, "1.0.0") ==
         "[{\"name\":\"argv\",\"value\":\"a?z \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 ?? ??? ??\","
         "\"kind\":\"nccl-test-config\",\"version\":\"1.0.0\",\"context\":{}}]");

@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 
 #include <cstdio>
+#include <memory>
 
 namespace ext {
 
@@ -58,7 +59,11 @@ static Api load() {
   SYM(global_init); SYM(easy_init); SYM(easy_setopt); SYM(easy_perform); SYM(easy_cleanup);
   SYM(easy_getinfo); SYM(easy_strerror); SYM(slist_append); SYM(slist_free_all);
 #undef SYM
-  if (a.ok) a.global_init(CURL_GLOBAL_DEFAULT);
+  if (!a.ok || a.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    dlclose(handle);
+    return {};
+  }
+  // Keep the library loaded for the lifetime of the cached function pointers.
   return a;
 }
 
@@ -71,38 +76,57 @@ bool http_put(const std::string &url, const std::string &body, const std::string
   static Api api = load();  // one dlopen and one global init per process
   if (!api.ok) { if (err) *err = "libcurl not available"; return false; }
 
-  CURL *h = api.easy_init();
+  // Destruction runs in reverse order, including on early returns and exceptions.
+  std::unique_ptr<slist, decltype(api.slist_free_all)> headers(nullptr, api.slist_free_all);
+  std::unique_ptr<CURL, decltype(api.easy_cleanup)> request(api.easy_init(), api.easy_cleanup);
+  CURL *h = request.get();
   if (!h) { if (err) *err = "curl_easy_init failed"; return false; }
 
-  slist *headers = api.slist_append(nullptr, ("Content-Type: " + content_type).c_str());
-  headers = api.slist_append(headers, "Expect:");  // no 100-continue round trip
-  if (!opt.auth_header.empty()) headers = api.slist_append(headers, opt.auth_header.c_str());
+  auto append = [&](const char *line) {
+    slist *next = api.slist_append(headers.get(), line);
+    if (!next) return false;
+    // The returned list includes the old nodes. Do not free them on reset.
+    headers.release();
+    headers.reset(next);
+    return true;
+  };
+  if (!append(("Content-Type: " + content_type).c_str()) ||
+      !append("Expect:") ||  // no 100-continue round trip
+      (!opt.auth_header.empty() && !append(opt.auth_header.c_str()))) {
+    if (err) *err = "curl_slist_append failed";
+    return false;
+  }
 
-  api.easy_setopt(h, CURLOPT_URL, url.c_str());
-  api.easy_setopt(h, CURLOPT_CUSTOMREQUEST, "PUT");
-  api.easy_setopt(h, CURLOPT_POSTFIELDS, body.data());
-  api.easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)body.size());
-  api.easy_setopt(h, CURLOPT_HTTPHEADER, headers);
-  api.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+  CURLcode rc = CURLE_OK;
+  auto set = [&](int option, auto value) {
+    if (rc == CURLE_OK) rc = api.easy_setopt(h, option, value);
+  };
+  set(CURLOPT_URL, url.c_str());
+  set(CURLOPT_CUSTOMREQUEST, "PUT");
+  set(CURLOPT_POSTFIELDS, body.data());
+  set(CURLOPT_POSTFIELDSIZE, (long)body.size());
+  set(CURLOPT_HTTPHEADER, headers.get());
+  set(CURLOPT_NOSIGNAL, 1L);
   // Endpoints are in-cluster collectors. Never route them through an http_proxy the job may set.
-  api.easy_setopt(h, CURLOPT_NOPROXY, "*");
-  api.easy_setopt(h, CURLOPT_FAILONERROR, 1L);
-  api.easy_setopt(h, CURLOPT_CONNECTTIMEOUT, opt.connect_timeout_s);
-  api.easy_setopt(h, CURLOPT_TIMEOUT, opt.max_time_s);
-  api.easy_setopt(h, CURLOPT_WRITEFUNCTION, &discard);
-  api.easy_setopt(h, CURLOPT_WRITEDATA, nullptr);
+  set(CURLOPT_NOPROXY, "*");
+  set(CURLOPT_FAILONERROR, 1L);
+  set(CURLOPT_CONNECTTIMEOUT, opt.connect_timeout_s);
+  set(CURLOPT_TIMEOUT, opt.max_time_s);
+  set(CURLOPT_WRITEFUNCTION, &discard);
+  set(CURLOPT_WRITEDATA, nullptr);
 
-  CURLcode rc = api.easy_perform(h);
   long status = 0;
-  api.easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+  if (rc == CURLE_OK) {
+    rc = api.easy_perform(h);
+    CURLcode info = api.easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+    if (rc == CURLE_OK) rc = info;
+  }
   bool ok = (rc == CURLE_OK) && status >= 200 && status < 300;
   if (!ok && err) {
     char b[160];
     snprintf(b, sizeof(b), "%s (http %ld)", api.easy_strerror(rc), status);
     *err = b;
   }
-  api.slist_free_all(headers);
-  api.easy_cleanup(h);
   return ok;
 }
 

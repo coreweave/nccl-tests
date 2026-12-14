@@ -30,5 +30,12 @@ check "foundation: the PUT arrived once"        '[[ $(npaths) -eq 1 ]]'
 check "foundation: rows pass the API rules"     '[[ $(validation) == PASS ]]'
 
 echo
+echo "# http: a failed libcurl setup step sends nothing and leaves nothing allocated"
+check "http: a normal PUT sends once"           '"$BUILD/http_setup_test" ok'
+check "http: failed library init"               '"$BUILD/http_setup_test" init'
+check "http: failed method option"              '"$BUILD/http_setup_test" method'
+check "http: failed auth header"                '"$BUILD/http_setup_test" header'
+
+echo
 echo "passed $PASS, failed $FAIL"
 [[ $FAIL -eq 0 ]]
