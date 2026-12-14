@@ -287,10 +287,13 @@ ENV UCX_VFS_ENABLE=no
 #     rm /opt/hpcx/nccl_rdma_sharp_plugin/lib/* && \
 #     rm -r /tmp/*
 
-# NCCL Tests
-ENV NCCL_TESTS_COMMITISH=b4d5beebca8a76cf01335f724d154b9b9d394d96
+# NCCL Tests, built from the CoreWeave fork of NVIDIA/nccl-tests. The fork extends the JSON
+# output and adds build-time hook points for an optional extension. No extension is built
+# here, so the hooks compile to nothing.
+ENV NCCL_TESTS_REPO=coreweave/nccl-tests-json
+ENV NCCL_TESTS_COMMITISH=2db7a4588328fd8deb36af4c79cfef2dad2456f2
 WORKDIR /opt/nccl-tests
-RUN wget -q -O - https://github.com/NVIDIA/nccl-tests/archive/${NCCL_TESTS_COMMITISH}.tar.gz | tar --strip-components=1 -xzf - && \
+RUN wget -q -O - https://github.com/${NCCL_TESTS_REPO}/archive/${NCCL_TESTS_COMMITISH}.tar.gz | tar --strip-components=1 -xzf - && \
     make -j20 MPI=1 && \
     ln -s /opt/nccl-tests /opt/nccl_tests
 

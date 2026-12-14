@@ -52,7 +52,10 @@ the following components:
 - NVIDIA [NCCL SHARP Plugin](https://github.com/Mellanox/nccl-rdma-sharp-plugins)
    for SHARP support in NCCL
 - NVIDIA [NCCL Tests](https://github.com/NVIDIA/nccl-tests) for verification
-   and benchmarking purposes
+   and benchmarking purposes, built from CoreWeave's fork
+   [nccl-tests-json](https://github.com/coreweave/nccl-tests-json). The fork
+   extends the JSON output and adds hook points for an optional result
+   reporter, which this image does not build in.
 - NVIDIA [DCGM](https://developer.nvidia.com/dcgm) for GPU tests and health
    checks
 - NVIDIA [bandwidthTest](https://docs.nvidia.com/cuda/demo-suite/index.html#bandwidthTest)
