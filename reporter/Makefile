@@ -27,7 +27,7 @@ $(BUILDDIR)/foundation_test: test/foundation_test.cc $(LIB)
 > $(CXX) $(CXXFLAGS) $< $(LIB) -ldl -pthread -o $@
 
 test: $(BUILDDIR)/foundation_test
-> bash test/run_tests.sh
+> BUILDDIR=$(BUILDDIR) bash test/run_tests.sh
 
 clean:
 > rm -rf $(BUILDDIR)

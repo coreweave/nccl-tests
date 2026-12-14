@@ -42,7 +42,7 @@ static void helpers() {
   CHECK(seconds_between(t, timespec{3, 0}) == 1.5);
 }
 
-// Returns two rows that follow the API rules, for the PUT.
+// Returns three rows that follow the API rules, for the PUT.
 static std::vector<Row> rows() {
   // A row needs a name and a value. An empty string and a non-finite number are not values.
   std::vector<Row> out;
@@ -62,6 +62,7 @@ static std::vector<Row> rows() {
   ctx_put(base, "empty", std::string());
   ctx_put(base, "nonfinite", std::nan(""));
   ctx_put(extra, "node", std::string("second"));
+  ctx_put(extra, "TAG_keep", std::string("later"));
   ctx_put(extra, "size-bytes", 8.0);
   ctx_put(extra, std::string(70, 'a'), std::string("long key"));
   add_row(out, "nccl-test-metric", "latency", Value::number(1.5), base, extra);
@@ -72,7 +73,7 @@ static std::vector<Row> rows() {
     CHECK(c[0].first == "node" && c[0].second.str == "first");
     CHECK(c[1].first == "size_bytes" && c[1].second.num == 8);
     CHECK(c[2].first == std::string(kMaxKeyLen, 'a'));
-    CHECK(c[3].first == "tag_keep");
+    CHECK(c[3].first == "tag_keep" && c[3].second.str == "tag");
   }
 
   // At most 64 entries, and tags are the ones that give way.
@@ -97,6 +98,14 @@ static std::vector<Row> rows() {
         "\"context\":{\"unit\":\"GB/s\",\"note\":\"a\\\"b\\n\"}},"
         "{\"name\":\"argv\",\"value\":\"x\",\"kind\":\"nccl-test-config\",\"version\":\"1.0.0\",\"context\":{}}]");
   CHECK(Value::text(std::string(kMaxStringBytes + 10, 'x')).str.size() == kMaxStringBytes);
+
+  // Bytes that are not UTF-8 would make the API reject the whole request, so each becomes '?'.
+  // Here: one stray byte, three valid sequences, an overlong form, a surrogate and a cut-off one.
+  add_row(out, "nccl-test-config", "argv",
+          Value::text("a\xFFz \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 \xC0\xAF \xED\xA0\x80 \xE2\x82"), {}, {});
+  CHECK(rows_to_json({out.back()}, "1.0.0") ==
+        "[{\"name\":\"argv\",\"value\":\"a?z \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 ?? ??? ??\","
+        "\"kind\":\"nccl-test-config\",\"version\":\"1.0.0\",\"context\":{}}]");
   return out;
 }
 

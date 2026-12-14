@@ -55,8 +55,8 @@ static Context clean_context(const Context &base, const Context &extra) {
     for (const Context *input : {&base, &extra}) {
       for (const auto &kv : *input) {
         if (out.size() >= kMaxContextEntries) return out;
-        if ((kv.first.compare(0, 4, "tag_") == 0) != tags) continue;
         std::string k = sanitize_key(kv.first);
+        if ((k.compare(0, 4, "tag_") == 0) != tags) continue;
         if (!key_ok(k) || kv.second.empty()) continue;
         bool dup = false;
         for (const auto &o : out) if (o.first == k) { dup = true; break; }
@@ -72,9 +72,22 @@ void add_row(std::vector<Row> &rows, const char *kind, const std::string &name, 
   if (!name.empty() && !v.empty()) rows.push_back({name, v, kind, clean_context(base, extra)});
 }
 
+// The length of the UTF-8 sequence that starts at s[i], or 0 when the bytes there are not UTF-8.
+static size_t utf8_len(const std::string &s, size_t i) {
+  unsigned char c = (unsigned char)s[i];
+  size_t n = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+  if (n == 0 || i + n > s.size()) return 0;
+  for (size_t k = 1; k < n; ++k) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return 0;
+  unsigned char d = n > 1 ? (unsigned char)s[i + 1] : 0;
+  // Overlong forms, UTF-16 surrogates and code points past U+10FFFF.
+  if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F)) return 0;
+  return n;
+}
+
 static void json_str(std::string &o, const std::string &s) {
   o.push_back('"');
-  for (unsigned char ch : s) {
+  for (size_t i = 0; i < s.size(); ++i) {
+    unsigned char ch = (unsigned char)s[i];
     switch (ch) {
       case '"': o += "\\\""; break;
       case '\\': o += "\\\\"; break;
@@ -83,7 +96,8 @@ static void json_str(std::string &o, const std::string &s) {
       case '\t': o += "\\t"; break;
       default:
         if (ch < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", ch); o += b; }
-        else o.push_back((char)ch);
+        else if (size_t n = utf8_len(s, i)) { o.append(s, i, n); i += n - 1; }
+        else o.push_back('?');  // not UTF-8, and one such byte would make the API reject the request
     }
   }
   o.push_back('"');

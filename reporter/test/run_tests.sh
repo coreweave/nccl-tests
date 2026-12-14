@@ -3,6 +3,7 @@
 # results API rules. Run via `make test`.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+BUILD=${BUILDDIR:-build}
 
 WORK=$(mktemp -d)
 MOCK=0
@@ -24,7 +25,7 @@ npaths() { if [[ -f $WORK/m.paths ]]; then wc -l < "$WORK/m.paths"; else echo 0;
 validation() { cat "$WORK/m.validation" 2>/dev/null || echo "NONE"; }
 
 echo "# foundation: helpers, row rules, JSON and one PUT"
-check "foundation: unit checks pass"            'build/foundation_test "http://127.0.0.1:$PORT/v2/runs/unit/results"'
+check "foundation: unit checks pass"            '"$BUILD/foundation_test" "http://127.0.0.1:$PORT/v2/runs/unit/results"'
 check "foundation: the PUT arrived once"        '[[ $(npaths) -eq 1 ]]'
 check "foundation: rows pass the API rules"     '[[ $(validation) == PASS ]]'
 
