@@ -28,6 +28,7 @@ echo "# foundation: helpers, row rules, JSON and one PUT"
 check "foundation: unit checks pass"            '"$BUILD/foundation_test" "http://127.0.0.1:$PORT/v2/runs/unit/results"'
 check "foundation: the PUT arrived once"        '[[ $(npaths) -eq 1 ]]'
 check "foundation: rows pass the API rules"     '[[ $(validation) == PASS ]]'
+check "mock: accepts and rejects at the limits" 'python3 test/mock_limits.py "$PORT"'
 
 echo
 echo "# http: a failed libcurl setup step sends nothing and leaves nothing allocated"

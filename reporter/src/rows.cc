@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <set>
 
 #include "util.h"
 
@@ -41,7 +43,7 @@ static std::string sanitize_key(const std::string &in) {
 // A key must start with a letter and must not be a name the API reserves.
 static bool key_ok(const std::string &k) {
   static const char *kReserved[] = {"name", "value", "value_string", "kind", "version",
-                                    "run_id", "region", "zone", "cluster", "cluster_org"};
+                                    "run_id", "region", "zone", "cluster", "cluster_org", "ingested_at"};
   if (k.empty() || !(k[0] >= 'a' && k[0] <= 'z')) return false;
   for (const char *r : kReserved) if (k == r) return false;
   return true;
@@ -69,7 +71,8 @@ static Context clean_context(const Context &base, const Context &extra) {
 
 void add_row(std::vector<Row> &rows, const char *kind, const std::string &name, const Value &v,
              const Context &base, const Context &extra) {
-  if (!name.empty() && !v.empty()) rows.push_back({name, v, kind, clean_context(base, extra)});
+  if (name.empty() || name.size() > kMaxStringBytes || v.empty()) return;
+  rows.push_back({name, v, kind, clean_context(base, extra)});
 }
 
 // The length of the UTF-8 sequence that starts at s[i], or 0 when the bytes there are not UTF-8.
@@ -113,8 +116,9 @@ static void json_value(std::string &o, const Value &v) {
 
 std::string rows_to_json(const std::vector<Row> &rows, const char *version) {
   std::string tail = ",\"version\":";
-  json_str(tail, version);
+  json_str(tail, clip_utf8(version, kMaxStringBytes));
   tail += ",\"context\":{";
+  std::map<std::string, std::set<std::string>> seen;  // the context keys sent so far, by kind
   std::string o;
   o.reserve(rows.size() * 400);
   o.push_back('[');
@@ -124,8 +128,11 @@ std::string rows_to_json(const std::vector<Row> &rows, const char *version) {
     o += ",\"value\":"; json_value(o, r.value);
     o += ",\"kind\":"; json_str(o, r.kind);
     o += tail;
+    std::set<std::string> &keys = seen[r.kind];
     bool first = true;
     for (const auto &kv : r.context) {
+      if (keys.size() >= kMaxKeysPerKind && !keys.count(kv.first)) continue;
+      keys.insert(kv.first);
       if (!first) o.push_back(',');
       first = false;
       json_str(o, kv.first); o.push_back(':'); json_value(o, kv.second);

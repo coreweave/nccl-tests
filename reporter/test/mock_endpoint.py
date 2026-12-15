@@ -16,20 +16,28 @@ PORT, OUT = int(sys.argv[1]), sys.argv[2]
 KIND = re.compile(r"^[a-z][a-z0-9_-]*$")
 CTX_KEY = re.compile(r"^[a-z][a-z0-9_]*$")
 RESERVED = {"name", "value", "value_string", "kind", "version", "run_id",
-            "region", "zone", "cluster", "cluster_org"}
+            "region", "zone", "cluster", "cluster_org", "ingested_at"}
+MAX_STRING_BYTES = 32768
+MAX_KEYS_PER_KIND = 256
+
+
+def too_long(s):
+    return isinstance(s, str) and len(s.encode()) > MAX_STRING_BYTES
 
 
 def validate(rows):
     errs = []
     if not isinstance(rows, list) or not rows:
         return ["empty or non-array body"]
+    keys = {}
     for i, r in enumerate(rows):
         if set(r) - {"name", "value", "kind", "version", "context"}:
             errs.append((i, "unknown field"))
         if not r.get("name"):
             errs.append((i, "name"))
-        if isinstance(r.get("value"), str) and len(r["value"].encode()) > 32768:
-            errs.append((i, "value longer than 32 KiB"))
+        for field in ("name", "value", "version"):
+            if too_long(r.get(field)):
+                errs.append((i, field + " longer than 32 KiB"))
         v = r.get("value")
         if isinstance(v, bool) or not (isinstance(v, (int, float)) or (isinstance(v, str) and v)):
             errs.append((i, "value type %r" % (v,)))
@@ -40,13 +48,17 @@ def validate(rows):
         ctx = r.get("context", {})
         if len(ctx) > 64:
             errs.append((i, "more than 64 context keys"))
+        keys.setdefault(str(r.get("kind")), set()).update(ctx)
         for k, cv in ctx.items():
             if not CTX_KEY.match(k) or len(k) > 64 or k in RESERVED:
                 errs.append((i, "context key " + k))
             if cv is None or isinstance(cv, (dict, list, bool)):
                 errs.append((i, "context value for " + k))
-            elif isinstance(cv, str) and len(cv.encode()) > 32768:
+            elif too_long(cv):
                 errs.append((i, "context value longer than 32 KiB for " + k))
+    for kind, seen in keys.items():
+        if len(seen) > MAX_KEYS_PER_KIND:
+            errs.append((kind, "more than 256 distinct context keys"))
     return errs
 
 

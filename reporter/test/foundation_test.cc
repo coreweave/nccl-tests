@@ -42,7 +42,7 @@ static void helpers() {
   CHECK(seconds_between(t, timespec{3, 0}) == 1.5);
 }
 
-// Returns three rows that follow the API rules, for the PUT.
+// Returns rows that follow the API rules, for the PUT.
 static std::vector<Row> rows() {
   // A row needs a name and a value. An empty string and a non-finite number are not values.
   std::vector<Row> out;
@@ -51,13 +51,23 @@ static std::vector<Row> rows() {
   add_row(out, "k", "n", Value::number(std::nan("")), {}, {});
   CHECK(out.empty());
 
+  // A name longer than the API allows is not a row either. The limit counts bytes, so 16,384
+  // two-byte characters fit and one more byte does not.
+  std::string wide_name;
+  for (size_t i = 0; i < kMaxStringBytes / 2; ++i) wide_name += "\xC3\xA9";
+  std::vector<Row> named;
+  add_row(named, "k", wide_name, Value::number(1), {}, {});
+  add_row(named, "k", wide_name + "a", Value::number(1), {}, {});
+  CHECK(named.size() == 1);
+
   // Context rules. Keys are lowercased and cut to 64 characters. A key that does not start
-  // with a letter, or that the API reserves, is dropped. The first value of a repeated key
-  // wins, base comes before extra, and tags come last.
+  // with a letter, or that the API reserves once it is normalized, is dropped. The first value
+  // of a repeated key wins, base comes before extra, and tags come last.
   Context base, extra;
   ctx_put(base, "tag_keep", std::string("tag"));
   ctx_put(base, "Node", std::string("first"));
   ctx_put(base, "name", std::string("reserved"));
+  ctx_put(base, "Ingested-At", std::string("reserved"));
   ctx_put(base, "1invalid", std::string("x"));
   ctx_put(base, "empty", std::string());
   ctx_put(base, "nonfinite", std::nan(""));
@@ -100,6 +110,27 @@ static std::vector<Row> rows() {
         "\"context\":{\"unit\":\"GB/s\",\"note\":\"a\\\"b\\n\"}},"
         "{\"name\":\"argv\",\"value\":\"x\",\"kind\":\"nccl-test-config\",\"version\":\"1.0.0\",\"context\":{}}]");
   CHECK(Value::text(std::string(kMaxStringBytes + 10, 'x')).str.size() == kMaxStringBytes);
+  CHECK(rows_to_json({one[1]}, std::string(kMaxStringBytes + 1, 'v').c_str())
+            .find("\"version\":\"" + std::string(kMaxStringBytes, 'v') + "\",") != std::string::npos);
+
+  // A request carries at most 256 distinct context keys per kind. Five rows with 52 new keys
+  // each would make 260, so the last four are left out. A key already sent stays, and
+  // another kind has its own count.
+  std::vector<Row> many;
+  for (int r = 0; r < 5; ++r) {
+    Context keys;
+    for (int i = 0; i < 52; ++i) ctx_put(keys, "key_" + std::to_string(r * 52 + i), 1.0);
+    add_row(many, "nccl-test-metric", "wide", Value::number(r), {}, keys);
+  }
+  Context again;
+  ctx_put(again, "key_0", 2.0);
+  ctx_put(again, "other", 2.0);
+  add_row(many, "nccl-test-metric", "repeat", Value::number(1), {}, again);
+  add_row(many, "nccl-test-config", "repeat", Value::text("x"), {}, again);
+  const std::string wide = rows_to_json(many, "1.0.0");
+  CHECK(wide.find("\"key_255\":") != std::string::npos && wide.find("\"key_256\":") == std::string::npos);
+  CHECK(wide.find("\"context\":{\"key_0\":2}}") != std::string::npos);
+  CHECK(wide.find("\"context\":{\"key_0\":2,\"other\":2}}") != std::string::npos);
 
   // Bytes that are not UTF-8 would make the API reject the whole request, so each becomes '?'.
   // Here: one stray byte, three valid sequences, an overlong form, a surrogate and a cut-off one.
@@ -110,6 +141,7 @@ static std::vector<Row> rows() {
   CHECK(rows_to_json({out.back()}, "1.0.0") ==
         "[{\"name\":\"argv\",\"value\":\"a?z \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 ?? ??? ??\","
         "\"kind\":\"nccl-test-config\",\"version\":\"1.0.0\",\"context\":{}}]");
+  out.insert(out.end(), many.begin(), many.end());  // sent too, so the mock sees the per-kind count
   return out;
 }
 
